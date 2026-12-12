@@ -37,7 +37,7 @@ const words = (s) => s.split(/[\s,]+/).filter(Boolean);
 export function rollout(root, { refresh }) {
   let profiles = [], insts = [], artifacts = null, builder = null, packs = [];
   const banner = h("div");
-  const firstStart = h("div"), buildInfo = h("div");
+  const firstStart = h("div"), buildInfo = h("div"), releaseInfo = h("div");
   let builds = [];
   const packInfo = h("p", { class: "muted small" }), packUpload = h("div");
   const ARCHIVES = ".zip,.tar.gz,.tgz,.tar";
@@ -85,13 +85,18 @@ export function rollout(root, { refresh }) {
     if (!v.workers.length) return toast(t("pick at least one worker"), true);
     const options = { start_timeout: (v.start || 15) * 60, smoke: v.smoke };
     if (v.drain) options.drain_timeout = v.drain * 60;
+    // what the new core does to the user database (a later core may upgrade it; the earlier one may not read it after)
+    const pv = await api("GET", `/api/admin/rollouts/preview?${qs({ profile_id: v.profile, workers: v.workers.join(",") })}`).catch(() => null);
+    const said = (pv?.workers || []).map((w) => w.words).filter(Boolean);
+    if (said.length && !confirm(t("Before you start — the user database:") + "\n\n" + said.join("\n\n") + "\n\n" + t("Start the rollout?"))) return;
     const res = await act(() => api("POST", "/api/admin/rollouts", { profile_id: Number(v.profile), worker_ids: v.workers.map(Number),
                                                                    window: v.window || 1, options }), t("Rollout started"), refresh);
-    if (res?.warnings?.length) alert(t("Started, with warnings:") + "\n\n" + res.warnings.join("\n"));
+    const left = (res?.warnings || []).filter((w) => !said.includes(w));
+    if (left.length) alert(t("Started, with warnings:") + "\n\n" + left.join("\n"));
   }, { cls: "primary" });
 
   root.append(
-    h("section", {}, head(t("Rollout"), startBtn), firstStart, buildInfo, banner, active, history),
+    h("section", {}, head(t("Rollout"), startBtn), firstStart, buildInfo, releaseInfo, banner, active, history),
     h("section", {}, head(t("Instances")), h("p", { class: "muted small" },
       t("How the launcher on each host starts the worker. Badge: match = the worker runs exactly its assigned render; " +
       "differs = it runs something else (not restarted yet, or a failed start).")), instT.el),
@@ -461,18 +466,24 @@ export function rollout(root, { refresh }) {
     act(() => api("PATCH", `/api/admin/node-packs/${p.id}`, { ui: !!v.ui, requirements_file: v.requirements_file.trim(),
       constraints: words(v.constraints), note: v.note }), t("Saved — Build to use it"), refresh);
   }
-  async function buildOnPlane(recipe = null) {
+  async function buildOnPlane(recipe = null, coreRef = null) {
     if (!builder?.configured) return toast(t("no control-plane builder here — build on a worker host (From a recipe) or with publish.py"), true);
     if (!builder.up) return toast(t("the builder is not running (docker compose ps builder)"), true);
     // the recipe for the GPU the farm's workers have, when they say (their ComfyUI reports cuda or rocm)
     const backends = new Set(insts.filter((i) => i.instance && i.instance.role !== "ui").map((i) => i.backend).filter(Boolean));
     const guess = builder.recipes.includes(recipe) ? recipe
                 : builder.recipes.find((r) => [...backends].some((b) => r.startsWith(b))) || "";
+    // a newer ComfyUI release than the recipe's own, when the builder found one (its own listing, checked again at the build)
+    const rel = builder.releases?.recipes || {};
+    const tags = [...new Set(Object.values(rel).flatMap((r) => (r.newer || []).map((x) => x.tag)))];
     const v = await formDialog(t("Build on the control plane"), [
       { name: "recipe", label: t("Recipe (the kind of GPU)"), type: "select", value: guess, required: true,
         options: [...(guess ? [] : [{ value: "", label: t("— pick the kind of GPU your workers have —") }]),
                   ...builder.recipes.map((x) => ({ value: x, label: builder.about?.[x] ? `${x} — ${builder.about[x]}` : x }))],
         tip: t("Which PyTorch the GPU workers get: rocm-… for AMD, cuda-… for NVIDIA (see the description). The UI worker's part is the same in every recipe.") },
+      { name: "core", label: t("ComfyUI"), type: "select", value: coreRef && tags.includes(coreRef) ? coreRef : "",
+        options: [{ value: "", label: t("the recipe's own release") }, ...tags.map((x) => ({ value: x, label: t("{tag} (newer)", { tag: x }) }))],
+        tip: t("A newer release is published as a core of its own and gets a template of its own; the workers keep theirs until you roll it out.") },
       { name: "roles", label: t("For"), type: "select", value: "both", options: [
         { value: "both", label: t("GPU workers and the UI worker") }, { value: "gpu", label: t("GPU workers only") },
         { value: "ui", label: t("the UI worker only") }] },
@@ -483,7 +494,8 @@ export function rollout(root, { refresh }) {
                            : t("none added yet — Add node pack first (System → Rollout → Node packs)") },
     ], t("Build"));
     if (!v) return;
-    const r = await act(() => api("POST", "/api/admin/builds", { recipe: v.recipe, roles: v.roles === "both" ? ["gpu", "ui"] : [v.roles], packs: !!v.packs }));
+    const r = await act(() => api("POST", "/api/admin/builds", { recipe: v.recipe, roles: v.roles === "both" ? ["gpu", "ui"] : [v.roles], packs: !!v.packs,
+                                                                ...(v.core ? { core_ref: v.core } : {}) }));
     if (!r) return;
     const tpl = await followBuild(t("Building {recipe} on the control plane", { recipe: v.recipe }), () => api("GET", `/api/admin/builds/${r.id}`));
     if (tpl) fromRecipe(typeof tpl === "string" ? tpl : null);
@@ -517,6 +529,34 @@ export function rollout(root, { refresh }) {
       ? [pill("done", t("done")), " ", t("Build of {recipe} done: template {template}", { ...what, template: b.template || "?" }), " ",
          button(t("From a recipe"), () => fromRecipe(b.template || null), { cls: "primary" })]
       : [pill("failed", t("failed")), " ", t("Build of {recipe} failed: {error}", { ...what, error: b.error || "" }), " ", button(t("Show the log"), follow)])));
+  }
+  function renderReleases(b) {
+    const rel = b.up ? b.releases : null;
+    const sig = JSON.stringify(rel ? [rel.checked, rel.recipes] : null);
+    if (releaseInfo.dataset.v === sig) return;                     // every 2 s: only when it changed
+    releaseInfo.dataset.v = sig;
+    if (!rel || !rel.recipes) return releaseInfo.replaceChildren();
+    const check = () => act(() => api("POST", "/api/admin/builder/releases"), t("Looking — the answer shows here in a moment"), () => setTimeout(refresh, 4000));
+    const rows = Object.entries(rel.recipes);
+    const newer = rows.filter(([, r]) => r.newer?.length);
+    const failed = rows.filter(([, r]) => r.error);
+    const checked = rel.checked ? when(rel.checked) : "?";
+    if (!newer.length) {
+      return releaseInfo.replaceChildren(h("p", { class: "muted small" },
+        failed.length ? t("ComfyUI releases: could not look ({error}) — checked {when}", { error: failed[0][1].error, when: checked })
+                      : t("ComfyUI: no release newer than the recipes' own — checked {when}", { when: checked }), " ",
+        button(t("Check now"), check)));
+    }
+    const lines = newer.map(([recipe, r]) => {
+      const top = r.newer[0];
+      return h("div", {}, pill(top.built ? "done" : "pending", top.built ? t("built") : t("new")), " ",
+        t("ComfyUI {tag} is out — recipe {recipe} builds {current}", { tag: top.tag, recipe, current: r.current || "?" }),
+        top.frontend ? h("span", { class: "muted small" }, " · " + t("frontend {v}", { v: top.frontend })) : "", " ",
+        top.built ? button(t("From a recipe"), () => fromRecipe(null))
+                  : button(t("Build with {tag}", { tag: top.tag }), () => buildOnPlane(recipe, top.tag), { cls: "primary" }));
+    });
+    releaseInfo.replaceChildren(h("div", { class: "callout" }, ...lines,
+      h("div", { class: "muted small" }, t("checked {when}", { when: checked }), " ", button(t("Check now"), check))));
   }
   function renderBuilder(b) {
     const fs = b.first_start || {};
@@ -623,6 +663,7 @@ export function rollout(root, { refresh }) {
         api("GET", "/api/admin/node-packs")]);
       insts = i; profiles = p; builder = b; packs = np;
       renderBuilder(b);
+      renderReleases(b);
       builds = b.configured ? await api("GET", "/api/admin/builds").catch(() => []) : [];
       renderBuilds(builds);
       syncRows(packT.tbody, np, (x) => x.id, buildPack, updatePackRow);

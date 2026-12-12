@@ -14,7 +14,7 @@ import asyncpg
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import launcher
+from .. import launcher, publish
 from ..rollout import backends as be
 from ..rollout import render as rd
 from ..rollout.engine import audit, profile_doc
@@ -151,6 +151,47 @@ def make_router(ctx: Ctx) -> APIRouter:
                 return {"ready": True, **json.load(f)}
         except (OSError, ValueError):
             return {"ready": True}
+
+    def db_revisions(core: str | None) -> list[str] | None:
+        """The user database migrations a core carries: its manifest's (cores built since this was added), else counted
+        in the store (older cores), else None — the router cannot see the store."""
+        if not core:
+            return None
+        m = manifest("core", core)
+        if m is None or not m.get("ready"):
+            return None
+        if isinstance(m.get("user_db_revisions"), list):
+            return [str(x) for x in m["user_db_revisions"]]
+        return publish.user_db_revisions(os.path.join(settings.artifacts_dir, "core", core))
+
+    def db_change(frm: dict | None, to: dict) -> dict:
+        """What a move from one profile's core to another's does to the user database (docs/design/07, "Going back"):
+        a core with more migrations upgrades it when it starts, and the earlier core may not read it after that."""
+        a, b = (frm or {}).get("core"), to.get("core")
+        flags = to.get("flags") or []
+        used = ("--enable-assets" in flags or "--windows-standalone-build" in flags) and "--disable-assets" not in flags
+        out = {"from_core": a, "to_core": b, "used": used}
+        if a == b:
+            return {**out, "verdict": "same core"}
+        ra, rb = db_revisions(a), db_revisions(b)
+        if ra is None or rb is None:
+            return {**out, "verdict": "unknown"}
+        added, gone = sorted(set(rb) - set(ra)), sorted(set(ra) - set(rb))
+        return {**out, "added": added, "removed": gone,
+                "verdict": "adds" if added else "removes" if gone else "no change"}
+
+    def db_words(name: str, d: dict) -> str | None:
+        if d["verdict"] == "adds":
+            return (f"{name}: {d['to_core']} adds {len(d['added'])} user database migration(s) ({', '.join(d['added'][:3])}"
+                    + (" …" if len(d["added"]) > 3 else "") + f") — once it has started, {d['from_core']} may not read that "
+                    "database: check before going back" + (", and workers share the user directory, so an upgraded one "
+                    "and one not yet upgraded use the same database during the rollout" if d["used"] else
+                    " (unused here: the profile does not turn the assets system on)"))
+        if d["verdict"] == "removes":
+            return (f"{name}: {d['to_core']} has {len(d['removed'])} user database migration(s) fewer than {d['from_core']} "
+                    "— an older core: it may not read a database the newer one upgraded"
+                    + ("" if d["used"] else " (unused here: the profile does not turn the assets system on)"))
+        return None
 
     def artifact_problems(profile: dict, inst: dict, caps: dict) -> tuple[list[str], list[str]]:
         """(errors, warnings) — contract §9: never a venv for another platform; an accelerator that is known must
@@ -613,6 +654,9 @@ def make_router(ctx: Ctx) -> APIRouter:
                         raise HTTPException(e.status_code, f"{name}: {e.detail}")
                     warnings += [f"{name}: {x}" for x in warn]
                     plan.append((wid, await running_profile(c, wid, inst)))    # what a failure goes back to
+                    d = db_change(await profile_doc(c, plan[-1][1]) if plan[-1][1] else None, prof)
+                    if w := db_words(name, d):
+                        warnings.append(w)
                 try:
                     async with c.transaction():
                         rid = await c.fetchval("INSERT INTO rollouts(target_profile_id, window_size, options, created_by) "
@@ -625,6 +669,35 @@ def make_router(ctx: Ctx) -> APIRouter:
                 await audit(c, who, "rollout started", f"rollout #{rid}", profile_id=body.profile_id, workers=ids,
                             window=body.window, options=body.options)
         return {"id": rid, "warnings": sorted(set(warnings))}
+
+    @api.get("/api/admin/rollouts/preview")
+    async def preview_rollout(profile_id: int, group_id: int | None = None, workers: str = "",
+                              x_comfyfarm_user: str | None = Header(default=None)):
+        """Before a rollout starts: per worker, the core it runs now, the one it would run, and what that does to the
+        user database — the words the start shows as warnings."""
+        ctx.admin(x_comfyfarm_user)
+        try:
+            ids = [int(x) for x in workers.split(",") if x.strip()]
+        except ValueError:
+            raise HTTPException(400, "workers: ids, comma-separated")
+        async with db.conn() as c:
+            to = await profile_doc(c, profile_id)
+            if to is None:
+                raise HTTPException(404, f"no profile {profile_id}")
+            if group_id is not None:
+                ids += [r["id"] for r in await c.fetch("SELECT w.id FROM workers w JOIN instances i ON i.worker_id = w.id "
+                                                       "WHERE w.group_id = $1 AND w.deleted_at IS NULL AND w.enabled "
+                                                       "ORDER BY w.name", group_id) if r["id"] not in ids]
+            out = []
+            for wid in dict.fromkeys(ids):
+                name = await c.fetchval("SELECT name FROM workers WHERE id = $1 AND deleted_at IS NULL", wid)
+                inst = await inst_row(c, wid)
+                if name is None or inst is None:
+                    continue
+                frm_id = await running_profile(c, wid, inst)
+                d = db_change(await profile_doc(c, frm_id) if frm_id else None, to)
+                out.append({"worker_id": wid, "worker": name, **d, "words": db_words(name, d)})
+        return {"profile_id": profile_id, "workers": out}
 
     @api.get("/api/admin/rollouts")
     async def list_rollouts(x_comfyfarm_user: str | None = Header(default=None), limit: int = 20):

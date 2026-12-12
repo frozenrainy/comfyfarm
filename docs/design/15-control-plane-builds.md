@@ -155,3 +155,24 @@ Then the same, on one real GPU server (AMD R9700, SD 1.5 from an artist's accoun
   and changed before `sudo`. It is piped to `sudo python3 -` now, written only once checked.
 - A build in progress is shown on the Rollout page after its dialog closes; the router's log has the audit events, and
   a restart's refused connections are one line, not one every few seconds.
+
+## New releases (0.1.0-dev.32, D-60)
+
+The builder looks for ComfyUI releases newer than each recipe's own: `git ls-remote --tags` of the recipe's repository,
+stable tags only (`vX.Y.Z`, no `-rc`), every six hours and when asked (`{"kind": "upstream"}`, the lookup lane). Recipes
+naming the same repository are listed once. The answer is `status/upstream.json` — per recipe the newer tags (at most
+ten, newest first) with the commit each names, whether a core of it is published, and for the newest the
+`comfyui-frontend-package` its `requirements.txt` pins (one raw file; GitHub repositories only; base address
+`COMFYFARM_BUILD_RAW_BASE`). The policy carries it; the router reads the file itself right after a look it asked for.
+
+```
+router ── {"kind": "build", "recipe", "roles", "nodes", "core_ref": "v0.47.1"} ──▶ builder
+builder: core_ref a stable tag? listed in the recipe's repository now? → publish.py recipe --core-ref v0.47.1
+         --core-commit <the commit it names now>
+publish: fetch the tag; the commit is that one (else: the tag moved); comfyui_version.py says 0.47.1 (else: refused);
+         core/comfyui-0.47.1 with user_db_revisions in its manifest; a template of its own (its core differs)
+```
+
+Nothing changes on the workers until that template is rolled out. The recipe keeps its own release: a later build
+without `core_ref` builds that again. Dashboard: a line on the Rollout page ("ComfyUI vX.Y.Z is out — Build with it",
+"Check now") and a ComfyUI field in the build dialog; `comfyfarm-ctl builds releases [--check]`, `builds start --core`.

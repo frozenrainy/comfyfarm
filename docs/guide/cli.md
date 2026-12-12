@@ -70,6 +70,8 @@ comfyfarm-ctl packs add https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite 
 comfyfarm-ctl packs update ComfyUI-VideoHelperSuite   # to the newest commit of its branch or tag
 comfyfarm-ctl builds recipes                          # is the builder up, which recipes
 comfyfarm-ctl builds start rocm-gfx1201 --wait        # exit 1 if the build failed
+comfyfarm-ctl builds releases --check                 # newer ComfyUI releases than the recipes' own (looks now)
+comfyfarm-ctl builds start rocm-gfx1201 --core v0.47.1 --wait   # with that release instead of the recipe's own
 comfyfarm-ctl profiles list
 comfyfarm-ctl rollouts start --profile farm-gpu-27 --group gpu --wait --yes   # exit 1 unless it succeeded
 comfyfarm-ctl rollouts abort 12 --wait

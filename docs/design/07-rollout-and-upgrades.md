@@ -102,3 +102,16 @@ within `comfy-upgrade/1` (export edition v1.1, §9):
   (only our publisher and launcher compare it); `rev` hashes the render as JSON with sorted keys and no whitespace;
   the extra-model-paths yaml carries only `custom_nodes`; a venv's base interpreter lies outside the venv and must
   exist at the same path on every worker using it.
+
+## Going back: the user database (0.1.0-dev.32, D-61)
+
+ComfyUI keeps a user database (`comfyui.db` in the user directory) and upgrades it with the migrations its core carries
+(`alembic_db/versions`). A rollout to a core with migrations the running one lacks upgrades it on the first start; going
+back afterwards (a failed step's revert, or a later rollout of the old profile) may leave the old core unable to read
+it. Publishing records a core's migrations in its manifest (`user_db_revisions`; for cores published before, the router
+counts them in the store). `GET /api/admin/rollouts/preview?profile_id=&group_id=&workers=` gives, per worker, the core
+it runs now (as the revert target is chosen), the target core and a verdict — same core · no change · adds N · removes
+N · unknown (the router cannot see the store) — and the start returns the same words as warnings; the dashboard asks
+before it starts. In ComfyUI 0.41 the database is used only with the assets system on (`--enable-assets`), off by
+default; the words say when a profile leaves it off. With it on, the workers share the user directory: during a
+rollout, upgraded workers and those not yet upgraded open the same database.

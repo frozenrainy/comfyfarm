@@ -423,7 +423,8 @@ def fetch(repo: str, ref: str, dest: str, submodules: dict | None = None) -> tup
     src = dest + ".git-src"
     subprocess.run(["git", "init", "-q", src], check=True)
     git_net(["git", "-C", src, "fetch", "-q", "--depth", "1", "--end-of-options", repo, ref])
-    commit = subprocess.run(["git", "-C", src, "rev-parse", "FETCH_HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    commit = subprocess.run(["git", "-C", src, "rev-parse", "FETCH_HEAD^{commit}"], check=True, capture_output=True,
+                            text=True).stdout.strip()         # an annotated tag's FETCH_HEAD is the tag, not its commit
     if subprocess.run(["git", "-C", src, "cat-file", "-e", "FETCH_HEAD:.gitmodules"], capture_output=True).returncode != 0:
         os.makedirs(dest)
         archive = subprocess.run(["git", "-C", src, "archive", "FETCH_HEAD"], check=True, capture_output=True).stdout
@@ -711,9 +712,35 @@ def venv_inputs(recipe: dict, role: str, requirements: list[str], extra: list[st
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()
 
 
+STABLE_REF = re.compile(r"^v(\d+\.\d+\.\d+)$")
+CORE_VERSION = re.compile(r"""^__version__\s*=\s*["']([^"']+)["']""", re.M)
+
+
+def check_core_version(core: str, ref: str) -> None:
+    """A release tag vX.Y.Z must be the release it says (comfyui_version.py) — a tag that moved to other code is
+    refused before anything is published. Refs that are not release tags (a commit) are not checked."""
+    m = STABLE_REF.match(ref or "")
+    path = os.path.join(core, "comfyui_version.py")
+    if not m or not os.path.isfile(path):
+        return
+    with open(path) as f:
+        v = CORE_VERSION.search(f.read(4096))
+    if v and v.group(1) != m.group(1):
+        raise Refused(f"ComfyUI {ref}: its comfyui_version.py says {v.group(1)} — not that release")
+
+
+def user_db_revisions(core: str) -> list[str]:
+    """The user database's migrations a core carries (alembic_db/versions): a later core with more of them upgrades
+    the database, and an earlier core may not read it after that (docs/design/07, "Going back")."""
+    d = os.path.join(core, "alembic_db", "versions")
+    if not os.path.isdir(d):
+        return []
+    return sorted(n for n in os.listdir(d) if n.endswith(".py") and not n.startswith("__"))
+
+
 def publish_recipe(art: str, name: str, uv: str | None = None, rebuild: bool = False, recipes: str | None = None,
                    ext: str | None = None, log=print, roles: tuple[str, ...] = ROLES, extra_nodes: list[dict] | None = None,
-                   platform: str | None = None) -> dict:
+                   platform: str | None = None, core_ref: str | None = None, core_commit: str | None = None) -> dict:
     """Publish what the recipe names, reusing what is already there with the same content, and write a profile
     template (<ART>/profiles/<template>.json, ComfyFarm's own — not part of the contract) for the dashboard."""
     recipe, ext = load_recipe(name, recipes), find_dir("worker_ext", ext)
@@ -734,7 +761,15 @@ def publish_recipe(art: str, name: str, uv: str | None = None, rebuild: bool = F
         subprocess.run([uv, "python", "install", py], check=True)
     with tempfile.TemporaryDirectory(prefix="comfyfarm-recipe-") as work:
         c = recipe["comfyui"]
-        core_src, core_commit = fetch(c["repo"], c["ref"], os.path.join(work, "core"))
+        if core_ref:                                  # a newer release than the recipe's own (the builder checked it)
+            c = {**c, "ref": core_ref}
+            log(f"core: ComfyUI {core_ref} instead of the recipe's {recipe['comfyui']['ref']}")
+        core_src, got = fetch(c["repo"], c["ref"], os.path.join(work, "core"))
+        if core_commit and got != core_commit:
+            raise Refused(f"ComfyUI {c['ref']} is commit {got[:12]} now, not {core_commit[:12]} as listed a moment ago — "
+                          f"the tag moved; build again to take the new one, or ask why it moved")
+        core_commit = got
+        check_core_version(core_src, c["ref"])
         core = "comfyui-" + (c["ref"].lstrip("v") if not COMMIT.match(c["ref"]) else c["ref"][:12])
         if not NAME.match(core):
             raise Refused(f"comfyui ref {c['ref']!r} does not make a name")
@@ -747,7 +782,8 @@ def publish_recipe(art: str, name: str, uv: str | None = None, rebuild: bool = F
                               f"(commit {core_commit[:12]})")
             log(f"core/{core}: already published, reused")
         else:
-            publish_tree(art, "core", core, core_src, source={"repo": c["repo"], "ref": c["ref"], "commit": core_commit})
+            publish_tree(art, "core", core, core_src, source={"repo": c["repo"], "ref": c["ref"], "commit": core_commit},
+                         user_db_revisions=user_db_revisions(core_src))
             log(f"core/{core}: published (commit {core_commit[:12]})")
         fetched, commits, subs, reqs = {}, {}, {}, {}
         for n in recipe.get("nodes", []):
@@ -868,6 +904,8 @@ def main(argv=None) -> int:
     ap.add_argument("--nodes-json", help="recipe: a JSON list of node packs to add (the control-plane builder's)")
     ap.add_argument("--platform", help="recipe: wheels for this uv platform tag, e.g. x86_64-manylinux_2_35")
     ap.add_argument("--ext", help="recipe: the directory holding worker_ext/ and ui_ext/ (default: like --recipes)")
+    ap.add_argument("--core-ref", help="recipe: this ComfyUI release tag instead of the recipe's own (vX.Y.Z)")
+    ap.add_argument("--core-commit", help="recipe: the commit --core-ref must be (refused if the tag moved)")
     a = ap.parse_args(argv)
     try:
         if a.kind == "recipe":
@@ -879,7 +917,7 @@ def main(argv=None) -> int:
                     raise Refused("--nodes-json: a list of node packs")
             m = publish_recipe(a.art, a.name, a.uv, a.rebuild, a.recipes, ext=a.ext, log=lambda x: print(x, file=sys.stderr),
                                roles=tuple(x.strip() for x in a.roles.split(",") if x.strip()), extra_nodes=extra,
-                               platform=a.platform)
+                               platform=a.platform, core_ref=a.core_ref, core_commit=a.core_commit)
         elif a.kind == "venv":
             m = publish_venv(a.art, a.name, a.python, a.requirements, a.accelerator, a.arch, a.pip_arg, a.uv)
         else:

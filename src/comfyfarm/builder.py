@@ -25,14 +25,14 @@ import sys
 import threading
 import time
 
-from . import fetch, publish
+from . import fetch, publish, upstream
 
 REQUEST = re.compile(r"^[0-9]{10,20}-[0-9a-f]{8}$")
 REF = re.compile(r"^(?!-)[A-Za-z0-9][A-Za-z0-9._/+-]{0,120}$")
 HTTPS = re.compile(r"^https://[A-Za-z0-9][A-Za-z0-9._~:/@-]*$")
 NODE_KEYS = {"name", "repo", "commit", "ui", "requirements_file", "constraints", "archive", "archive_name"}
 # which requests each lane takes: a lookup never waits for a build, nor a build for a 30 GB download
-LANES = {"resolve": ("resolve",), "build": ("build",), "model": ("model", "model-file", "model-inbox", "model-remove")}
+LANES = {"resolve": ("resolve", "upstream"), "build": ("build",), "model": ("model", "model-file", "model-inbox", "model-remove")}
 UPLOAD = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 HF_REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 HF_PATH = re.compile(r"^(?!/)(?!.*(^|/)\.\.?(/|$))[A-Za-z0-9._ +()/-]{1,300}$")
@@ -40,6 +40,8 @@ SAFE_MODELS = (".safetensors", ".sft", ".gguf")     # load as data; .ckpt/.pt/.p
 MAX_REQUEST = 256 * 1024
 MAX_NODES = 200
 HEARTBEAT = 30.0
+UPSTREAM_EVERY = 6 * 3600.0     # how often the builder looks for new ComfyUI releases on its own
+UPSTREAM_AGAIN = 60.0           # an asked-for check within this of the last one answers from the last one
 LOG_TAIL = 6000
 
 
@@ -78,6 +80,7 @@ class Builder:
         self.run = runner
         self.key = key                     # the signing key of the copies GPU hosts make (docs/design/16)
         self.lock = threading.Lock()
+        self.upstream_lock = threading.Lock()
 
     # ---- what the router may ask -------------------------------------------------------------------------------
     def recipes(self) -> list[str]:
@@ -132,7 +135,55 @@ class Builder:
                 "node_archives": self.node_archives, "inbox": os.path.join(self.models, "inbox") if self.models else None,
                 "model_formats": None if self.allow_pickle else list(SAFE_MODELS),
                 "hf_token": bool(self.hf_token_file and os.path.isfile(self.hf_token_file)),
-                "alive": now(), "pid": os.getpid()}
+                "upstream": self.upstream_state(), "alive": now(), "pid": os.getpid()}
+
+    # ---- new ComfyUI releases (docs/design/15) -------------------------------------------------------------------
+    def recipe_doc(self, name: str) -> dict:
+        with open(os.path.join(self.share, "recipes", name + ".json")) as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) else {}
+
+    def upstream_state(self) -> dict | None:
+        try:
+            with open(os.path.join(self.status, "upstream.json")) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return None
+        built = set(publish.ready(self.art, "core")) if self.art and os.path.isdir(self.art) else set()
+        for r in (doc.get("recipes") or {}).values():       # built since the check: said now, not at the check
+            for row in r.get("newer") or []:
+                row["built"] = f"comfyui-{str(row.get('tag', ''))[1:]}" in built
+        return doc
+
+    def refresh_upstream(self, force: bool = False) -> dict:
+        """Every recipe's repository listed once (recipes sharing one are listed together); the answer is
+        status/upstream.json, which the policy carries to the router."""
+        with self.upstream_lock:
+            last = self.upstream_state()
+            if last and not force:
+                return last
+            if last and force and time.time() - last.get("at", 0) < UPSTREAM_AGAIN:
+                return last
+            built = set(publish.ready(self.art, "core")) if self.art and os.path.isdir(self.art) else set()
+            out, by_repo = {}, {}
+            for r in self.recipes():
+                try:
+                    c = self.recipe_doc(r).get("comfyui") or {}
+                except (OSError, ValueError):
+                    continue
+                repo, ref = c.get("repo"), c.get("ref")
+                if not isinstance(repo, str) or not repo:
+                    continue
+                key = (repo, ref)
+                if key not in by_repo:
+                    by_repo[key] = upstream.check(repo, ref, publish.git_net, built=built)
+                out[r] = by_repo[key]
+            doc = {"at": time.time(), "checked": now(), "recipes": out}
+            write_json(os.path.join(self.status, "upstream.json"), doc)
+            n = sum(1 for x in out.values() if x.get("newer"))
+            say(f"releases: {n} of {len(out)} recipe(s) have a newer ComfyUI"
+                + "".join(f" — {r}: {x['newer'][0]['tag']} (recipe {x.get('current')})" for r, x in out.items() if x.get("newer")))
+            return doc
 
     # ---- signatures (docs/design/16) ---------------------------------------------------------------------------
     def ensure_key(self) -> None:
@@ -254,11 +305,23 @@ class Builder:
             if st["kind"] in ("model", "model-file"):
                 st["model"] = f"{req.get('folder')}/{req.get('filename')}"[:300]
             write_json(os.path.join(self.status, rid + ".json"), st)
-            say(f"{rid}: {req.get('kind')} " + (f"{req.get('recipe')} ({','.join(req.get('roles') or publish.ROLES)}, "
-                                               f"{len(req.get('nodes') or [])} node pack(s))" if req.get("kind") == "build"
-                                               else f"{req.get('repo')} {req.get('path', '')} {req.get('ref') or 'HEAD'}".replace("  ", " ")))
+            if req.get("kind") == "build":
+                what = (f"{req.get('recipe')} ({','.join(req.get('roles') or publish.ROLES)}, "
+                        f"{len(req.get('nodes') or [])} node pack(s)"
+                        + (f", ComfyUI {str(req.get('core_ref'))[:20]}" if req.get("core_ref") is not None else "") + ")")
+                st["recipe"] = str(req.get("recipe"))[:100] + (f" · ComfyUI {str(req.get('core_ref'))[:20]}"
+                                                               if req.get("core_ref") is not None else "")
+                write_json(os.path.join(self.status, rid + ".json"), st)
+            elif req.get("kind") == "upstream":
+                what = "new ComfyUI releases"
+            else:
+                what = f"{req.get('repo')} {req.get('path', '')} {req.get('ref') or 'HEAD'}".replace("  ", " ")
+            say(f"{rid}: {req.get('kind')} {what}")
             if req.get("kind") == "resolve":
                 st.update(self.resolve(req))
+            elif req.get("kind") == "upstream":
+                doc = self.refresh_upstream(force=True)
+                st.update(recipes=len(doc.get("recipes") or {}), checked=doc.get("checked"))
             elif req.get("kind") == "build":
                 st.update(self.build(rid, req))
             elif req.get("kind") == "model":
@@ -312,8 +375,11 @@ class Builder:
         if not isinstance(roles, list) or not roles or set(roles) - set(publish.ROLES):
             raise Refused("roles: gpu, ui or both")
         nodes = self.check_nodes(req.get("nodes") or [])
+        core = self.core_release(recipe, req.get("core_ref"))
         argv = [sys.executable, "-m", "comfyfarm.publish", "recipe", self.art, recipe, "--recipes", self.share,
                 "--ext", self.share, "--roles", ",".join(roles)]
+        if core:
+            argv += ["--core-ref", core[0], "--core-commit", core[1]]
         if self.uv:
             argv += ["--uv", self.uv]
         if self.platform:
@@ -333,7 +399,24 @@ class Builder:
             template = json.loads(p.stdout or b"null")
         except ValueError:
             template = None
-        return {"recipe": recipe, "roles": roles, "nodes": len(nodes), "template": (template or {}).get("template")}
+        return {"recipe": recipe, "roles": roles, "nodes": len(nodes), "template": (template or {}).get("template"),
+                **({"core_ref": core[0], "core_commit": core[1]} if core else {})}
+
+    def core_release(self, recipe: str, ref) -> tuple[str, str] | None:
+        """A build "with ComfyUI vX.Y.Z" instead of the recipe's own release: only a stable tag of the recipe's own
+        repository, and the commit it names now (listed here, not taken from the request) — the build checks it got
+        that commit. None: the recipe's own release."""
+        if ref is None:
+            return None
+        if not isinstance(ref, str) or not upstream.version(ref):
+            raise Refused(f"core_ref: a release tag like v0.47.1, not {str(ref)[:40]!r}")
+        repo = (self.recipe_doc(recipe).get("comfyui") or {}).get("repo")
+        if not isinstance(repo, str) or not repo:
+            raise Refused(f"recipe {recipe} names no ComfyUI repository")
+        tags = upstream.list_tags(repo, publish.git_net)
+        if ref not in tags:
+            raise Refused(f"{ref} is not a release of {repo} (its newest: {max(tags, key=upstream.version) if tags else 'none'})")
+        return ref, tags[ref]
 
     # ---- models (docs/design/17) -------------------------------------------------------------------------------
     def hf_headers(self) -> dict:
@@ -568,6 +651,17 @@ class Builder:
                 time.sleep(poll)
         for kind in LANES:
             threading.Thread(target=lane, args=(kind,), daemon=True).start()
+
+        def releases():
+            while True:
+                try:
+                    last = self.upstream_state()
+                    if not last or time.time() - last.get("at", 0) >= UPSTREAM_EVERY:
+                        self.refresh_upstream(force=True)
+                except Exception as e:                   # never stop looking because one look failed
+                    say(f"releases: {type(e).__name__}: {e}")
+                time.sleep(300)
+        threading.Thread(target=releases, daemon=True).start()
         while True:
             write_json(os.path.join(self.status, "policy.json"), self.policy())
             time.sleep(HEARTBEAT)

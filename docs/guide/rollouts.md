@@ -170,6 +170,16 @@ environment). The token value itself is refused: it would be stored in the ledge
    the rollout is in maintenance after it, and its step says so ("still in maintenance as before the rollout"): turn
    it off once the worker is fit ([D-46](../design/decisions.md)).
 
+5. **A new ComfyUI release** ([D-60](../design/decisions.md)): the builder looks every six hours (and on *Check now*)
+   for releases newer than each recipe's own. The Rollout page then says "ComfyUI vX.Y.Z is out" with *Build with
+   vX.Y.Z* — or pick the release in the build dialog's *ComfyUI* field. It becomes a core of its own and a template of its
+   own; *From a recipe*, then roll it out (the UI worker first, then one GPU worker before the rest). The recipe keeps
+   its own release for later builds.
+6. **The user database** ([D-61](../design/decisions.md)): before a rollout starts, the dashboard says when the new core
+   carries user database migrations the running one lacks — after it has started, going back to the old core may not
+   read that database. In ComfyUI 0.41 the database is used only with `--enable-assets`; without that flag it is only
+   a note.
+
 The backend `manual` needs no agent: the dashboard tells an operator which instance to restart and waits for it.
 
 ## 4. Removing an artifact

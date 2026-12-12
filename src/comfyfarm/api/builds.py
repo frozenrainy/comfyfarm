@@ -18,7 +18,7 @@ import asyncpg
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
-from .. import publish
+from .. import publish, upstream
 from ..rollout import backends as be
 from ..rollout import render as rd
 from ..rollout.engine import audit, profile_doc
@@ -38,6 +38,7 @@ class BuildIn(BaseModel):
     recipe: str
     roles: list[str] = ["gpu", "ui"]
     packs: bool = True                  # with the node packs of the dashboard
+    core_ref: str | None = None         # a ComfyUI release tag instead of the recipe's own; the builder checks it
 
 
 class ResolveIn(BaseModel):
@@ -125,6 +126,20 @@ def builder_status(builds_dir: str, rid: str) -> dict | None:
         return {"id": rid, "state": "queued"} if os.path.exists(os.path.join(builds_dir, "requests", rid + ".json")) else None
 
 
+def releases(builds_dir: str | None, p: dict | None) -> dict | None:
+    """New ComfyUI releases the builder found (docs/design/15): its policy carries them (with what is built since), and
+    a check asked for just now is read straight from its file instead of waiting for the next policy."""
+    last = (p or {}).get("upstream")
+    if not builds_dir:
+        return last
+    try:
+        with open(os.path.join(builds_dir, "status", "upstream.json")) as f:
+            now = json.load(f)
+    except (OSError, ValueError):
+        return last
+    return now if not last or (now.get("at") or 0) > (last.get("at") or 0) else last
+
+
 def read_policy(builds_dir: str | None) -> dict | None:
     """What the builder says it does (its policy file, rewritten every 30 s), and whether it is up."""
     if not builds_dir:
@@ -203,7 +218,15 @@ def make_router(ctx: Ctx) -> APIRouter:
                 "about": (p or {}).get("about", {}),
                 "node_sources": (p or {}).get("node_sources", []), "node_archives": bool((p or {}).get("node_archives")),
                 "artifacts": bool(s.artifacts_dir),
-                "signing": bool((p or {}).get("signing_key")), "first_start": dict(first)}
+                "signing": bool((p or {}).get("signing_key")), "first_start": dict(first),
+                "releases": releases(s.builds_dir, p)}
+
+    @api.post("/api/admin/builder/releases")
+    async def check_releases(x_comfyfarm_user: str | None = Header(default=None)):
+        """Look for new ComfyUI releases now (the builder also looks every few hours on its own)."""
+        ctx.admin(x_comfyfarm_user)
+        need_builder()
+        return {"id": write_request({"kind": "upstream"})}
 
     @api.get("/api/admin/getting-started")
     async def getting_started(x_comfyfarm_user: str | None = Header(default=None)):
@@ -238,6 +261,8 @@ def make_router(ctx: Ctx) -> APIRouter:
             raise HTTPException(400, f"no recipe {body.recipe!r} in the builder (it has: {', '.join(p.get('recipes', []))})")
         if not body.roles or set(body.roles) - set(publish.ROLES):
             raise HTTPException(400, "roles: gpu, ui or both")
+        if body.core_ref is not None and not upstream.version(body.core_ref):
+            raise HTTPException(400, f"core_ref: a ComfyUI release tag like v0.47.1, not {body.core_ref[:40]!r}")
         nodes = []
         if body.packs:
             async with db.conn() as c:
@@ -255,9 +280,11 @@ def make_router(ctx: Ctx) -> APIRouter:
             if any("archive" in n for n in nodes) and not p.get("node_archives"):
                 raise HTTPException(400, "the builder takes no node pack archives (its COMFYFARM_BUILD_NODE_ARCHIVES is off) — "
                                          "build without them, or ask whoever runs it")
-        rid = write_request({"kind": "build", "recipe": body.recipe, "roles": body.roles, "nodes": nodes, "by": who})
+        rid = write_request({"kind": "build", "recipe": body.recipe, "roles": body.roles, "nodes": nodes, "by": who,
+                             **({"core_ref": body.core_ref} if body.core_ref else {})})
         async with db.conn() as c:
-            await audit(c, who, "build requested", body.recipe, request=rid, roles=body.roles, packs=len(nodes))
+            await audit(c, who, "build requested", body.recipe, request=rid, roles=body.roles, packs=len(nodes),
+                        **({"core_ref": body.core_ref} if body.core_ref else {}))
         return {"id": rid, "packs": len(nodes)}
 
     @api.get("/api/admin/builds/{rid}")

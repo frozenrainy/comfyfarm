@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import io
 import json
+import time
 import os
 import stat
 import uuid
@@ -339,6 +340,10 @@ class PlayBuilder:
                 if req["kind"] == "resolve":
                     st.update(state="done", commit=self.commits[req["ref"] or "HEAD"]) if (req["ref"] or "HEAD") in self.commits \
                         else st.update(state="failed", error=f"no ref {req['ref']!r}")
+                elif req["kind"] == "upstream":
+                    self.builder.write_json(str(self.builds / "status" / "upstream.json"), {"at": time.time(), "checked": "now",
+                                            "recipes": {"rocm-x": {"current": "v0.41.0", "newer": [{"tag": "v0.47.1", "built": False}]}}})
+                    st.update(state="done", recipes=1)
                 elif req["kind"] == "build":
                     st.update(recipe=req["recipe"], state="failed" if req["recipe"] in self.fail else "done",
                               template=f"{req['recipe']}-1", **({"error": "pip failed"} if req["recipe"] in self.fail else {}))
@@ -393,6 +398,13 @@ async def test_ctl_workers_builds_packs_and_rollouts(farm_b):
         assert rc == ctl.FAILED and json.loads(o)["state"] == "failed"
         rc, o = await ctl_("builds", "show", b["id"], "--json")
         assert rc == 0 and json.loads(o)["state"] == "done"
+        # new ComfyUI releases: --check asks the builder and shows its answer; a build with one names the tag
+        rc, o = await ctl_("builds", "releases", "--check", "--json")
+        assert rc == 0 and json.loads(o)["recipes"]["rocm-x"]["newer"][0]["tag"] == "v0.47.1", o
+        rc, o = await ctl_("builds", "start", "rocm-x", "--core", "v0.47.1", "--no-packs", "--wait", "--json")
+        assert rc == 0 and pb.seen[-1]["core_ref"] == "v0.47.1"
+        rc, o = await ctl_("builds", "start", "rocm-x", "--core", "master", "--json")
+        assert rc == ctl.FAILED and "release tag" in json.loads(o)["error"]
 
         # node packs: pinned to the commit the builder looks up; update moves it; remove asks first
         rc, o = await ctl_("packs", "add", "https://github.com/someone/ComfyUI-Thing.git", "--ref", "main", "--gpu-only",
@@ -414,7 +426,7 @@ async def test_ctl_workers_builds_packs_and_rollouts(farm_b):
         assert rc == 0
         rc, o = await ctl_("packs", "list", "--json")
         assert json.loads(o) == []
-        assert {r["kind"] for r in pb.seen} == {"resolve", "build"}
+        assert {r["kind"] for r in pb.seen} == {"resolve", "build", "upstream"}
     finally:
         pb.stop()
 

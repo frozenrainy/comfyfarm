@@ -424,3 +424,19 @@ tokens that is no longer acceptable. → All of it goes through `audit()`, which
 request came with one; the router keeps that header only when the gateway vouched for the request. A password is
 recorded as "(set)", never its value.
 
+**D-60 New ComfyUI releases are found by git, named by tag, pinned by the builder.** *(design 15)* — Upgrading the core
+meant someone noticing a release and editing a recipe. → The builder lists the stable tags (`vX.Y.Z`) of each recipe's
+own repository with `git ls-remote` — the transport builds already fetch with; never api.github.com, which a farm of the
+same design found silent behind a proxy — every six hours and when asked, and the dashboard offers "Build with vX.Y.Z".
+The router names only the tag: the builder lists the repository again, takes the commit the tag names now, the build
+refuses a fetch that is another commit (the tag moved) or whose `comfyui_version.py` is another release. The repository
+is the recipe's, never the request's. The frontend version shown next to it is one raw file from a base address the
+operator can point at a mirror (`COMFYFARM_BUILD_RAW_BASE`).
+
+**D-61 A rollout says what a new core does to the user database.** *(design 07)* — A core with more migrations in
+`alembic_db/versions` upgrades ComfyUI's user database when it starts; the earlier core may not read it afterwards, so
+"go back" is not always free. → A core's manifest lists its migrations (`user_db_revisions`; counted in the store for
+cores published before), and the rollout preview and start say "adds N — check before going back" per worker. In
+ComfyUI 0.41 the database is used only with the assets system on (`--enable-assets`); a profile without it is told so.
+With it on, workers share the user directory, so during a rollout an upgraded worker and one not yet upgraded use the
+same database — said too.

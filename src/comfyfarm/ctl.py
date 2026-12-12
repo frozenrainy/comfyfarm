@@ -473,10 +473,44 @@ def cmd_builds_show(args):
 def cmd_builds_start(args):
     f = connect(args)
     roles = [r.strip() for r in args.roles.split(",") if r.strip()]
-    r = f.call("POST", "/api/admin/builds", {"recipe": args.recipe, "roles": roles, "packs": not args.no_packs})
+    body = {"recipe": args.recipe, "roles": roles, "packs": not args.no_packs}
+    if args.core:
+        body["core_ref"] = args.core
+    r = f.call("POST", "/api/admin/builds", body)
     if not args.json:
-        print(f"build {r['id']} requested ({r['packs']} node pack(s))", file=sys.stderr)
+        print(f"build {r['id']} requested ({r['packs']} node pack(s)" + (f", ComfyUI {args.core}" if args.core else "") + ")",
+              file=sys.stderr)
     build_result(args, f, r["id"], args.wait)
+
+
+def releases_text(rel: dict | None) -> str:
+    if not rel or not rel.get("recipes"):
+        return "no look for ComfyUI releases yet (builds releases --check)"
+    lines = []
+    for recipe, r in sorted(rel["recipes"].items()):
+        if r.get("error"):
+            lines.append(f"{recipe}: {r['error']}")
+        elif r.get("newer"):
+            top = r["newer"][0]
+            lines.append(f"{recipe}: ComfyUI {top['tag']} is out (the recipe builds {r.get('current')})"
+                         + (f" · frontend {top['frontend']}" if top.get("frontend") else "") + (" · built" if top.get("built") else "")
+                         + (f" · also {', '.join(x['tag'] for x in r['newer'][1:4])}" if len(r["newer"]) > 1 else ""))
+        else:
+            lines.append(f"{recipe}: nothing newer than {r.get('current')}")
+    return "\n".join(lines) + f"\nchecked {rel.get('checked', '?')}"
+
+
+def cmd_builds_releases(args):
+    """New ComfyUI releases the builder found (it looks every few hours); --check: look now and wait for the answer."""
+    f = connect(args)
+    if args.check:                  # the router reads the builder's answer file as soon as the look is done
+        rid = f.call("POST", "/api/admin/builder/releases")["id"]
+        st = wait_until(args, lambda: f.call("GET", f"/api/admin/builds/{rid}"), lambda b: b.get("state") in ("done", "failed"),
+                        lambda b: "looking for new ComfyUI releases…", "the look")
+        if st.get("state") != "done":
+            raise Fail(FAILED, f"the look failed: {st.get('error')}", st)
+    doc = f.call("GET", "/api/admin/builder")
+    out(args, doc.get("releases"), releases_text(doc.get("releases")))
 
 
 def resolve_commit(args, f, repo: str, ref: str) -> str:
@@ -673,8 +707,12 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("recipe")
     sp.add_argument("--roles", default="gpu,ui", help="gpu, ui or gpu,ui (default)")
     sp.add_argument("--no-packs", action="store_true", help="without the dashboard's node packs")
+    sp.add_argument("--core", metavar="vX.Y.Z", help="this ComfyUI release instead of the recipe's own (see: builds releases)")
     sp.add_argument("--log", action="store_true", help="print the tail of its log")
     waiting(sp, what="the build ends")
+    sp = add("releases", cmd_builds_releases, "new ComfyUI releases than the recipes' own (--check: look now)", builds)
+    sp.add_argument("--check", action="store_true", help="look now instead of showing the last look")
+    waiting(sp, what="the look ends")
 
     packs = sub.add_parser("packs", help="node packs the builds take (admin)", parents=[common]).add_subparsers(dest="packs_cmd", metavar="action")
     add("list", cmd_packs_list, "every node pack with its pinned commit", packs)
