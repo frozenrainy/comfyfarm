@@ -367,6 +367,8 @@ export default {
   "checked {when}": "확인 {when}",
   "Before you start — the user database:": "시작 전에 — 사용자 DB:",
   "Start the rollout?": "롤아웃을 시작할까요?",
+  "Notifications: webhook URL": "알림: 웹훅 URL",
+  "Rollouts and releases POST their start, stop, going back and end here (JSON with a text line); empty: off. Often carries a token: the audit log never shows it": "롤아웃과 릴리스의 시작·멈춤·되돌림·끝을 이 주소로 POST 합니다 (JSON, 사람이 읽는 text 줄 포함). 비우면 끔. 토큰이 들어가는 경우가 많아 감사 로그에는 값을 남기지 않습니다",
   // ---- a model's use before it is deleted ----
   "Delete {name} from the farm? It goes from the model store; {where}.": "{name} 을(를) 팜에서 지울까요? 모델 저장소에서 빠지고, {where}.",
   "No queued or running job uses it.": "대기·실행 중인 작업 중 이 모델을 쓰는 것은 없습니다.",

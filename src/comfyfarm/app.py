@@ -43,6 +43,8 @@ class Router:
         self.rollout = Engine(self)
         from .rollout.release import Releases
         self.releases = Releases(self)                  # docs/design/20: rollouts driven one after another
+        from .core.notify import Notifier
+        self.notifier = Notifier(self)                  # the webhook (System → Settings): rollouts and releases
         self.rollout_ops = None                         # set by api/rollout.py: what a release starts its legs with
         self.tasks: list[asyncio.Task] = []
         self.background: list = []              # coroutine functions the API modules add (api/builds.py: first start)
@@ -53,7 +55,7 @@ class Router:
         await self.first_admin_code()
         if loops:
             self.tasks = [asyncio.create_task(x.run()) for x in (self.health, self.dispatcher, self.reconciler, self.events,
-                                                                  self.rollout, self.releases)]
+                                                                  self.rollout, self.releases, self.notifier)]
             self.tasks.append(asyncio.create_task(self.listen()))
             self.tasks += [asyncio.create_task(f()) for f in self.background]
 
@@ -103,6 +105,7 @@ class Router:
                 await t
         await self.adapter.close()
         await self.rollout.stop()
+        await self.notifier.stop()
         await self.db.close()
 
 

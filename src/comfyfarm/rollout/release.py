@@ -43,6 +43,12 @@ class Releases:
         return self.r.rollout_ops        # set by api/rollout.py
 
     async def notify(self, event: str, rid: int, **detail):
+        n = getattr(self.r, "notifier", None)
+        if n is not None:
+            words = {"started": "started", "leg started": f"leg {detail.get('leg')} started (rollout #{detail.get('rollout')})",
+                     "leg done": f"leg {detail.get('leg')} done", "stopped": f"stopped — {detail.get('error', '')}",
+                     "going back": "going back", "abandoned": "abandoned", "succeeded": "succeeded", "gone_back": "gone back"}
+            n.emit("release." + event.replace(" ", "_"), f"release #{rid} {words.get(event, event)}", release=rid, **detail)
         for h in list(self.hooks):
             try:
                 await h(event, rid, detail)

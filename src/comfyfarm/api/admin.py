@@ -23,7 +23,16 @@ USERNAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
 SETTINGS = {
     "login_user_list": (bool, False, "Login page offers the user names as a drop-down (anyone who can open the login "
                                      "page sees them; passwords are still required)"),
+    "webhook_url": (str, "", "Rollouts and releases POST their start, stop, going back and end here (JSON with a text "
+                             "line); empty: off. Often carries a token: the audit log never shows it"),
 }
+SECRET_SETTINGS = {"webhook_url"}                   # recorded as (set)/(cleared), never their value (D-59)
+WEBHOOK = re.compile(r"^https?://[^\s/?#@]+(:[0-9]{1,5})?(/[^\s]*)?$")
+
+
+def check_setting(k: str, v):
+    if k == "webhook_url" and v and (len(v) > 2000 or not WEBHOOK.match(v.strip())):
+        raise HTTPException(400, "webhook_url: an http(s) URL (no user:password@ — put a token in the path or query)")
 
 
 async def get_setting(c, key: str):
@@ -522,13 +531,15 @@ def make_router(ctx: Ctx) -> APIRouter:
                 raise HTTPException(400, f"unknown setting {k!r}")
             if not isinstance(v, SETTINGS[k][0]):
                 raise HTTPException(400, f"{k} must be {SETTINGS[k][0].__name__}")
+            check_setting(k, v)
         async with db.conn() as c:
             async with c.transaction():
                 for k, v in body.items():
                     await c.execute("INSERT INTO settings(key, value, updated_by) VALUES ($1, $2, $3) ON CONFLICT (key) "
                                     "DO UPDATE SET value = excluded.value, updated_at = now(), updated_by = excluded.updated_by",
                                     k, v, who)
-                    await audit(c, who, "setting changed", k, value=v)
+                    await audit(c, who, "setting changed", k,
+                                value=("(set)" if v else "(cleared)") if k in SECRET_SETTINGS else v)
         return {"saved": True}
 
     # ---- statistics -------------------------------------------------------------------------------------------

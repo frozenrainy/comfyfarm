@@ -347,6 +347,10 @@ class Engine:
                 status = "aborted" if aborting else "failed" if bad else "succeeded"
                 await c.execute("UPDATE rollouts SET status = $2, finished_at = now() WHERE id = $1", rid, status)
                 await audit(c, actor, f"rollout {status}", f"rollout #{rid}")
+                bad_steps = await c.fetch("SELECT w.name, s.status, s.error FROM rollout_steps s JOIN workers w ON "
+                                          "w.id = s.worker_id WHERE s.rollout_id = $1 AND s.status = ANY($2::text[]) "
+                                          "ORDER BY s.id", rid, list(BAD))
+                release = await c.fetchval("SELECT release_id FROM rollouts WHERE id = $1", rid)
                 done = await c.fetch("SELECT w.id, w.group_id, w.kind FROM rollout_steps s JOIN workers w ON w.id = s.worker_id "
                                      "WHERE s.rollout_id = $1 AND s.status = 'done' ORDER BY s.id", rid)
                 groups = list(dict.fromkeys(r["group_id"] for r in done if r["group_id"] is not None))
@@ -366,6 +370,11 @@ class Engine:
             except Exception as e:
                 log.warning("object_info refresh after rollout failed: %s", type(e).__name__)
         log.info("rollout #%s %s", rid, status)
+        n = getattr(self.r, "notifier", None)
+        if n is not None:
+            why = "; ".join(f"{b['name']} {b['status']}: {b['error'] or ''}".strip() for b in bad_steps)[:500]
+            n.emit("rollout." + status, f"rollout #{rid} {status}" + (f" — {why}" if why else ""), rollout=rid,
+                   **({"release": release} if release else {}))
 
     # ---- one worker ---------------------------------------------------------------------------------------------
     async def set_step(self, sid: int, status: str, detail: str | None = None, error: str | None = None):

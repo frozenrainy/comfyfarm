@@ -150,10 +150,17 @@ Every action is audited (`release #n (user)` as the rollouts' actor).
 - A release card above the active rollout: legs as a row of chips (done · running · waiting · failed · skipped), the
   running leg's rollout as today, the four buttons.
 
-## Notifications
+## Notifications (D-63)
 
-The driver calls one hook at: release start, leg done, stopped, going back, over. This is where ⑥ (a webhook URL,
-retried, never blocking the release) plugs in.
+One webhook URL (System → Settings, `webhook_url`; empty = off). `core/notify.py` POSTs JSON —
+`{"event", "text", "at", "release"?, "rollout"?, …}`, where `text` is a line a person reads — for:
+- releases: started · leg started / done · stopped (with why) · going back · abandoned · succeeded · gone back;
+- rollouts: started (by hand) · succeeded / failed / aborted (failed steps named).
+
+A queue in memory and one sender. Each POST is tried four times (after 2, 10 and 30 s). Nothing waits for it, and a full
+queue drops (logged). A notification never delivered is an audit entry ("notification failed", the HTTP status or error
+type). The URL is never in the audit log or an error: it often carries a token, so the setting is audited as
+(set)/(cleared).
 
 ## Tests (fake hosts, as test_rollout)
 

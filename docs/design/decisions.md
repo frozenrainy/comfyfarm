@@ -450,3 +450,8 @@ missed. After a router restart only an interruption between steps is resumed on 
 otherwise). Going back follows `last_action`, so a retry never moves a worker halfway back up again, and counts workers
 by the profile they run, not by leg status; a worker with no step of the release to say where it came from is listed,
 not moved.
+
+**D-63 One webhook for rollouts and releases, never in their way.** *(design 20)* — Nobody watches a release for five
+hours; it must say when it stops. → A single URL in System → Settings gets a JSON POST (with a readable `text` line) at
+rollout and release start, stop, going back and end. It is retried four times from a queue in memory and never blocks or
+fails a rollout; one never delivered is audited without the URL, and the setting itself is audited as (set)/(cleared).

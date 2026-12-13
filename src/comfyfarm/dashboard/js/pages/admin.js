@@ -364,7 +364,8 @@ function stats(root, { refresh }) {
 }
 
 // ---- site settings ------------------------------------------------------------------------------------------------
-const SETTING_LABELS = { login_user_list: "Pick the user name from a list on the login page" };
+const SETTING_LABELS = { login_user_list: "Pick the user name from a list on the login page",
+                         webhook_url: "Notifications: webhook URL" };
 
 function settings(root, { refresh }) {
   const box = h("div", { class: "panel stack" });
@@ -403,11 +404,19 @@ function settings(root, { refresh }) {
       const next = JSON.stringify(all);
       if (next === sig) return;
       sig = next;
-      box.replaceChildren(...Object.entries(all).map(([key, st]) => h("div", {},
-        h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.value === true, onchange: (e) =>
-          act(() => api("PUT", "/api/admin/settings", { [key]: e.target.checked }), t("Saved"), refresh) }),
-          ` ${SETTING_LABELS[key] ? t(SETTING_LABELS[key]) : key}`),
-        h("div", { class: "muted small" }, t(st.description)))));
+      const label = (key) => (SETTING_LABELS[key] ? t(SETTING_LABELS[key]) : key);
+      box.replaceChildren(...Object.entries(all).map(([key, st]) => {
+        if (typeof st.default === "string") {               // a text setting (the webhook URL): a field and Save
+          const input = h("input", { type: "text", value: st.value || "", placeholder: "https://…", style: "width: 100%" });
+          return h("div", {}, h("label", {}, label(key)), input,
+            h("div", {}, button(t("Save"), () => act(() => api("PUT", "/api/admin/settings", { [key]: input.value.trim() }), t("Saved"), refresh))),
+            h("div", { class: "muted small" }, t(st.description)));
+        }
+        return h("div", {},
+          h("label", { class: "check" }, h("input", { type: "checkbox", checked: st.value === true, onchange: (e) =>
+            act(() => api("PUT", "/api/admin/settings", { [key]: e.target.checked }), t("Saved"), refresh) }), ` ${label(key)}`),
+          h("div", { class: "muted small" }, t(st.description)));
+      }));
     },
   };
 }

@@ -680,6 +680,8 @@ def make_router(ctx: Ctx) -> APIRouter:
             async with c.transaction():
                 rid, warnings = await create_rollout(c, who, body.profile_id, body.worker_ids, body.group_id, body.window,
                                                      body.options)
+        if getattr(router, "notifier", None) is not None:
+            router.notifier.emit("rollout.started", f"rollout #{rid} started by {who}", rollout=rid)
         return {"id": rid, "warnings": warnings}
 
     @api.get("/api/admin/rollouts/preview")

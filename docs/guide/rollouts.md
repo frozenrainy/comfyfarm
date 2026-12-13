@@ -191,6 +191,10 @@ environment). The token value itself is refused: it would be stored in the ledge
      - *Abandon* — it ends where it is.
    - *Pause* lets the running leg finish and starts no other.
    - After a success, *Back to the previous version* is the same as *Go back*.
+8. **Notifications** ([D-63](../design/decisions.md)): put a webhook URL in *System → Settings*.
+   - Rollouts and releases POST JSON there when they start, stop for you, go back and end. Each POST has a `text` line
+     for a chat channel.
+   - Nothing waits for it. A POST that never arrives is in the audit log.
 
 The backend `manual` needs no agent: the dashboard tells an operator which instance to restart and waits for it.
 
