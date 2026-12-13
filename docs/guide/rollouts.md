@@ -180,6 +180,18 @@ environment). The token value itself is refused: it would be stored in the ledge
    read that database. In ComfyUI 0.41 the database is used only with `--enable-assets`; without that flag it is only
    a note.
 
+7. **A release** ([D-62](../design/decisions.md), design 20): *New release* upgrades the farm in one go.
+   - Pick the GPU workers' target, and the UI worker's if it changes. *Show the plan* lists the legs and who is left
+     out (already on the target), and says what the move does to the user database.
+   - The legs, one after another: in every group one worker first with a smoke job, then the rest. The UI worker goes
+     last when the core changes, first when only node packs or venvs do.
+   - It goes on by itself; you may close the browser. If anything fails it stops and waits for you:
+     - *Resume* — the leg that stopped goes again.
+     - *Go back* — every worker the release moved returns to what it ran before.
+     - *Abandon* — it ends where it is.
+   - *Pause* lets the running leg finish and starts no other.
+   - After a success, *Back to the previous version* is the same as *Go back*.
+
 The backend `manual` needs no agent: the dashboard tells an operator which instance to restart and waits for it.
 
 ## 4. Removing an artifact

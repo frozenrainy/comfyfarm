@@ -1,6 +1,7 @@
-# 20 — Releases: rollouts driven one after another (draft for review)
+# 20 — Releases: rollouts driven one after another (D-62)
 
-Status: **design, not built**. Decisions marked *open* wait for review.
+Status: **built (0.1.0-dev.32)** — `rollout/release.py`, `api/releases.py`, migration 0022. The open questions of the draft
+were decided as proposed (end of this document).
 
 ## Why
 
@@ -120,7 +121,9 @@ When stopped (or paused, or after success), the release offers:
 - **Go back** — every worker that runs a target of this release goes back to the profile its step in this release came
   from (`rollout_steps.from_profile_id` of its `done` step).
   - **Counted by worker, not by leg status**: the workers whose running profile is a target now. A half-done leg, or a
-    worker someone moved by hand meanwhile, is then counted as it is.
+    worker someone moved back by hand meanwhile, is then counted as it is.
+  - A worker on a target with no `done` step of this release to say where it came from (moved there by hand) is
+    listed as not moved: guessing its way back would be a guess.
   - Order: the reverse of the plan, as legs (canary first per group), `last_action = go_back`.
   - On a succeeded release this is "back to the previous version" (the proposal's ③): the same thing.
 - **Abandon** — the release ends; workers stay where they are; their profiles are what each runs (the badge says).
@@ -136,8 +139,8 @@ POST /api/admin/releases                 {gpu_profile_id, ui_profile_id?, group_
 POST /api/admin/releases/preview         the same, nothing started
 GET  /api/admin/releases[/{id}]          the plan, each leg's rollout and its steps
 POST /api/admin/releases/{id}/pause | resume | go-back | abandon
-comfyfarm-ctl release start --gpu-profile P [--ui-profile U] [--group G …] [--ui-order first|last] --wait
-comfyfarm-ctl release status|pause|resume|go-back|abandon [ID] [--wait]
+comfyfarm-ctl releases start --gpu-profile P [--ui-profile U] [--group G …] [--ui-order first|last] --wait
+comfyfarm-ctl releases status|pause|resume|go-back|abandon [ID] [--wait]
 ```
 
 Every action is audited (`release #n (user)` as the rollouts' actor).
@@ -169,15 +172,15 @@ retried, never blocking the release) plugs in.
    - mid-step → stopped, saying which step.
 6. Restart while going back: it goes on going back. A test that runs it through "advance" must fail.
 7. A rollout started by hand blocks the next leg: the release waits and says so, then goes on.
-8. Go back counts by worker: a worker moved by hand to the old profile mid-release is not moved again; one moved to the
-   target by hand is.
+8. Go back counts by worker: a worker moved by hand to the old profile mid-release is not moved again; a worker outside
+   the release that runs the target is left alone.
 
-## Open (for review)
+All eight are in `tests/test_release_driver.py`. With the row lock, the `last_action` branch or the "between steps" check
+taken out, their tests fail (checked).
 
-1. `ui_order` default: `last` for a core change, `first` otherwise (above) — or always one of them?
-2. Canary in every group, or only in the first GPU group (the others start with all their workers)? Proposed: every
-   group. Groups can differ (GPU, driver), and the cost is a few minutes per group.
-3. *Pause*: wait for the running leg (proposed), or also offer "pause now" (abort the running leg)? *Abandon* already
-   aborts.
-4. The auto-resume limit of three, and resuming only between steps — the same as the other farm, kept strict here
-   because of D-38.
+## Decided at review (as proposed)
+
+1. `ui_order` default: `last` for a core change, `first` otherwise; the start screen shows why and can change it.
+2. A canary in every group: groups can differ (GPU, driver), and the cost is a few minutes per group.
+3. *Pause* waits for the running leg; *Abandon* aborts it.
+4. At most three resumes on its own, and only between steps (D-38).

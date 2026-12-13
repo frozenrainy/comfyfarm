@@ -41,6 +41,9 @@ class Router:
         self.dispatcher.ready = self.events.ready
         from .rollout.engine import Engine
         self.rollout = Engine(self)
+        from .rollout.release import Releases
+        self.releases = Releases(self)                  # docs/design/20: rollouts driven one after another
+        self.rollout_ops = None                         # set by api/rollout.py: what a release starts its legs with
         self.tasks: list[asyncio.Task] = []
         self.background: list = []              # coroutine functions the API modules add (api/builds.py: first start)
         self.setup_code: str | None = None      # set while the farm has no administrator (first_admin_code)
@@ -50,7 +53,7 @@ class Router:
         await self.first_admin_code()
         if loops:
             self.tasks = [asyncio.create_task(x.run()) for x in (self.health, self.dispatcher, self.reconciler, self.events,
-                                                                  self.rollout)]
+                                                                  self.rollout, self.releases)]
             self.tasks.append(asyncio.create_task(self.listen()))
             self.tasks += [asyncio.create_task(f()) for f in self.background]
 
@@ -142,14 +145,14 @@ def create_app(settings: Settings) -> FastAPI:
 
     app = FastAPI(title="ComfyFarm", lifespan=lifespan)
     from .api import (account, admin as admin_api, artifacts, builds as builds_api, control, dashboard, models as models_api,
-                      rollout as rollout_api, setup as setup_api, stock, uploads as uploads_api)
+                      releases as releases_api, rollout as rollout_api, setup as setup_api, stock, uploads as uploads_api)
     from .api.context import Ctx
     from .identity import TrustGatewayHeaders
     app.add_middleware(TrustGatewayHeaders, secret=settings.gateway_secret, dev=settings.dev_identity is not None)
     ctx = Ctx(router, settings)
     identity, is_admin = ctx.identity, ctx.is_admin
-    for module in (stock, dashboard, account, admin_api, control, rollout_api, setup_api, builds_api, artifacts, models_api,
-                   uploads_api):
+    for module in (stock, dashboard, account, admin_api, control, rollout_api, releases_api, setup_api, builds_api, artifacts,
+                   models_api, uploads_api):
         app.include_router(module.make_router(ctx))
 
     @app.exception_handler(Busy)

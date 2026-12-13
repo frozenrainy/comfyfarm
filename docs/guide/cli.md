@@ -75,6 +75,9 @@ comfyfarm-ctl builds start rocm-gfx1201 --core v0.47.1 --wait   # with that rele
 comfyfarm-ctl profiles list
 comfyfarm-ctl rollouts start --profile farm-gpu-27 --group gpu --wait --yes   # exit 1 unless it succeeded
 comfyfarm-ctl rollouts abort 12 --wait
+comfyfarm-ctl releases start --gpu-profile farm-gpu-28 --ui-profile farm-ui-28 --wait --yes   # every group, UI by the rule
+comfyfarm-ctl releases status --wait                   # exit 1 when it stops for a person
+comfyfarm-ctl releases resume | go-back | abandon      # the latest release (or give its id)
 ```
 
 Workers, groups, profiles and node packs are named by name or id. Profiles are still made in the dashboard

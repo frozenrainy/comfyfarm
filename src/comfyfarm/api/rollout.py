@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from types import SimpleNamespace
 
 import asyncpg
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -626,49 +627,60 @@ def make_router(ctx: Ctx) -> APIRouter:
                 "created_at": iso(r["created_at"]), "finished_at": iso(r["finished_at"]), "error": r["error"],
                 "steps": [step_doc(s) for s in steps]}
 
+    async def create_rollout(c, who: str, profile_id: int, worker_ids: list[int], group_id: int | None = None,
+                             window: int = 1, options: dict | None = None, release: tuple[int, int] | None = None,
+                             actor: str | None = None) -> tuple[int, list[str]]:
+        """A rollout and its steps, inside the caller's transaction (the API's start; a release's leg, docs/design/20,
+        under its lock on the release). 409: another rollout is active."""
+        options = options or {}
+        if not 1 <= window <= 16:
+            raise HTTPException(400, "window must be 1..16")
+        for k, v in options.items():
+            if k not in OPTION_KEYS or not isinstance(v, OPTION_KEYS[k]) or (v is not True and v is not False and v < 0):
+                raise HTTPException(400, f"bad option {k!r}")
+        ids = list(dict.fromkeys(worker_ids))
+        if group_id is not None:
+            ids += [r["id"] for r in await c.fetch("SELECT w.id FROM workers w JOIN instances i ON i.worker_id = w.id "
+                                                   "WHERE w.group_id = $1 AND w.deleted_at IS NULL AND w.enabled "
+                                                   "ORDER BY w.name", group_id) if r["id"] not in ids]
+        if not ids:
+            raise HTTPException(400, "no workers selected")
+        warnings, plan = [], []
+        for wid in ids:
+            name = await c.fetchval("SELECT name FROM workers WHERE id = $1 AND deleted_at IS NULL", wid)
+            if name is None:
+                raise HTTPException(404, f"no worker {wid}")
+            try:
+                inst, prof, _render, warn = await check_assignment(c, wid, profile_id)
+            except HTTPException as e:
+                raise HTTPException(e.status_code, f"{name}: {e.detail}")
+            warnings += [f"{name}: {x}" for x in warn]
+            plan.append((wid, await running_profile(c, wid, inst)))    # what a failure goes back to
+            d = db_change(await profile_doc(c, plan[-1][1]) if plan[-1][1] else None, prof)
+            if w := db_words(name, d):
+                warnings.append(w)
+        try:
+            async with c.transaction():
+                rid = await c.fetchval("INSERT INTO rollouts(target_profile_id, window_size, options, created_by, release_id, "
+                                       "release_leg) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", profile_id, window,
+                                       options, who, release[0] if release else None, release[1] if release else None)
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "another rollout is active")
+        await c.executemany("INSERT INTO rollout_steps(rollout_id, worker_id, position, from_profile_id, to_profile_id) "
+                            "VALUES ($1, $2, $3, $4, $5)",
+                            [(rid, wid, i, frm, profile_id) for i, (wid, frm) in enumerate(plan)])
+        await audit(c, actor or who, "rollout started", f"rollout #{rid}", profile_id=profile_id, workers=ids, window=window,
+                    options=options, **({"release": release[0], "leg": release[1]} if release else {}))
+        return rid, sorted(set(warnings))
+
     @api.post("/api/admin/rollouts")
     async def start_rollout(body: RolloutIn, x_comfyfarm_user: str | None = Header(default=None)):
         who = ctx.admin(x_comfyfarm_user)
-        if not 1 <= body.window <= 16:
-            raise HTTPException(400, "window must be 1..16")
-        for k, v in body.options.items():
-            if k not in OPTION_KEYS or not isinstance(v, OPTION_KEYS[k]) or (v is not True and v is not False and v < 0):
-                raise HTTPException(400, f"bad option {k!r}")
         async with db.conn() as c:
             async with c.transaction():
-                ids = list(dict.fromkeys(body.worker_ids))
-                if body.group_id is not None:
-                    ids += [r["id"] for r in await c.fetch("SELECT w.id FROM workers w JOIN instances i ON i.worker_id = w.id "
-                                                           "WHERE w.group_id = $1 AND w.deleted_at IS NULL AND w.enabled "
-                                                           "ORDER BY w.name", body.group_id) if r["id"] not in ids]
-                if not ids:
-                    raise HTTPException(400, "no workers selected")
-                warnings, plan = [], []
-                for wid in ids:
-                    name = await c.fetchval("SELECT name FROM workers WHERE id = $1 AND deleted_at IS NULL", wid)
-                    if name is None:
-                        raise HTTPException(404, f"no worker {wid}")
-                    try:
-                        inst, prof, _render, warn = await check_assignment(c, wid, body.profile_id)
-                    except HTTPException as e:
-                        raise HTTPException(e.status_code, f"{name}: {e.detail}")
-                    warnings += [f"{name}: {x}" for x in warn]
-                    plan.append((wid, await running_profile(c, wid, inst)))    # what a failure goes back to
-                    d = db_change(await profile_doc(c, plan[-1][1]) if plan[-1][1] else None, prof)
-                    if w := db_words(name, d):
-                        warnings.append(w)
-                try:
-                    async with c.transaction():
-                        rid = await c.fetchval("INSERT INTO rollouts(target_profile_id, window_size, options, created_by) "
-                                               "VALUES ($1, $2, $3, $4) RETURNING id", body.profile_id, body.window, body.options, who)
-                except asyncpg.UniqueViolationError:
-                    raise HTTPException(409, "another rollout is active")
-                await c.executemany("INSERT INTO rollout_steps(rollout_id, worker_id, position, from_profile_id, to_profile_id) "
-                                    "VALUES ($1, $2, $3, $4, $5)",
-                                    [(rid, wid, i, frm, body.profile_id) for i, (wid, frm) in enumerate(plan)])
-                await audit(c, who, "rollout started", f"rollout #{rid}", profile_id=body.profile_id, workers=ids,
-                            window=body.window, options=body.options)
-        return {"id": rid, "warnings": sorted(set(warnings))}
+                rid, warnings = await create_rollout(c, who, body.profile_id, body.worker_ids, body.group_id, body.window,
+                                                     body.options)
+        return {"id": rid, "warnings": warnings}
 
     @api.get("/api/admin/rollouts/preview")
     async def preview_rollout(profile_id: int, group_id: int | None = None, workers: str = "",
@@ -722,6 +734,38 @@ def make_router(ctx: Ctx) -> APIRouter:
             steps = await c.fetch(STEPS + "WHERE s.rollout_id = $1 ORDER BY s.position", rid)
         return rollout_doc(r, steps)
 
+    async def abort_in(c, rid: int, who: str) -> str:
+        """Inside the caller's transaction (the API; a release that is abandoned). Returns the status it was."""
+        st = await c.fetchval("SELECT status FROM rollouts WHERE id = $1 FOR UPDATE", rid)
+        if st is None:
+            raise HTTPException(404, "not found")
+        if st == "running":
+            await c.execute("UPDATE rollouts SET status = 'aborting' WHERE id = $1", rid)
+        elif st == "interrupted":
+            for s in await c.fetch("SELECT s.*, w.name FROM rollout_steps s JOIN workers w ON w.id = s.worker_id "
+                                   "WHERE s.rollout_id = $1 AND s.status NOT IN ('pending','done','failed','reverted',"
+                                   "'revert_failed','skipped')", rid):
+                if s["status"] == "fetching":          # only copies ran: nothing about the worker changed
+                    await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', "
+                                    "finished_at = now() WHERE id = $1", s["id"])
+                elif s["status"] == "draining":
+                    if not s["was_maintenance"]:
+                        await c.execute("UPDATE workers SET maintenance = false WHERE id = $1", s["worker_id"])
+                        await audit(c, who, "maintenance off", s["name"], rollout=rid)
+                    await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', finished_at = now() "
+                                    "WHERE id = $1", s["id"])
+                else:
+                    await c.execute("UPDATE rollout_steps SET status = 'failed', finished_at = now(), error = "
+                                    "'interrupted during ' || status || '; left in maintenance — check this worker' "
+                                    "WHERE id = $1", s["id"])
+            await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', finished_at = now() "
+                            "WHERE rollout_id = $1 AND status = 'pending'", rid)
+            await c.execute("UPDATE rollouts SET status = 'aborted', finished_at = now() WHERE id = $1", rid)
+        elif st != "aborting":
+            raise HTTPException(409, f"rollout is {st}")
+        await audit(c, who, "rollout abort", f"rollout #{rid}")
+        return st
+
     @api.post("/api/admin/rollouts/{rid}/abort")
     async def abort_rollout(rid: int, x_comfyfarm_user: str | None = Header(default=None)):
         """Running: no new steps; a worker still draining goes back to work; restarts already under way finish.
@@ -730,34 +774,7 @@ def make_router(ctx: Ctx) -> APIRouter:
         who = ctx.admin(x_comfyfarm_user)
         async with db.conn() as c:
             async with c.transaction():
-                st = await c.fetchval("SELECT status FROM rollouts WHERE id = $1 FOR UPDATE", rid)
-                if st is None:
-                    raise HTTPException(404, "not found")
-                if st == "running":
-                    await c.execute("UPDATE rollouts SET status = 'aborting' WHERE id = $1", rid)
-                elif st == "interrupted":
-                    for s in await c.fetch("SELECT s.*, w.name FROM rollout_steps s JOIN workers w ON w.id = s.worker_id "
-                                           "WHERE s.rollout_id = $1 AND s.status NOT IN ('pending','done','failed','reverted',"
-                                           "'revert_failed','skipped')", rid):
-                        if s["status"] == "fetching":          # only copies ran: nothing about the worker changed
-                            await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', "
-                                            "finished_at = now() WHERE id = $1", s["id"])
-                        elif s["status"] == "draining":
-                            if not s["was_maintenance"]:
-                                await c.execute("UPDATE workers SET maintenance = false WHERE id = $1", s["worker_id"])
-                                await audit(c, who, "maintenance off", s["name"], rollout=rid)
-                            await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', finished_at = now() "
-                                            "WHERE id = $1", s["id"])
-                        else:
-                            await c.execute("UPDATE rollout_steps SET status = 'failed', finished_at = now(), error = "
-                                            "'interrupted during ' || status || '; left in maintenance — check this worker' "
-                                            "WHERE id = $1", s["id"])
-                    await c.execute("UPDATE rollout_steps SET status = 'skipped', detail = 'aborted', finished_at = now() "
-                                    "WHERE rollout_id = $1 AND status = 'pending'", rid)
-                    await c.execute("UPDATE rollouts SET status = 'aborted', finished_at = now() WHERE id = $1", rid)
-                elif st != "aborting":
-                    raise HTTPException(409, f"rollout is {st}")
-                await audit(c, who, "rollout abort", f"rollout #{rid}")
+                st = await abort_in(c, rid, who)
         router.dispatcher.wake.set()
         return {"status": "aborting" if st == "running" else "aborted"}
 
@@ -795,4 +812,8 @@ def make_router(ctx: Ctx) -> APIRouter:
         return {"items": [{"id": r["id"], "at": iso(r["at"]), "actor": r["actor"], "action": r["action"], "target": r["target"],
                            "detail": r["detail"]} for r in rows], "total": total, "offset": offset, "upto": top}
 
+    # what a release (docs/design/20) starts its legs with — the same code as the API's, never a copy of it
+    router.rollout_ops = SimpleNamespace(create=create_rollout, abort=abort_in, running_profile=running_profile,
+                                         check_assignment=check_assignment, db_change=db_change, db_words=db_words,
+                                         inst_row=inst_row, rollout_doc=rollout_doc, steps_sql=STEPS)
     return api

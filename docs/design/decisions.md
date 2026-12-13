@@ -440,3 +440,13 @@ cores published before), and the rollout preview and start say "adds N — check
 ComfyUI 0.41 the database is used only with the assets system on (`--enable-assets`); a profile without it is told so.
 With it on, workers share the user directory, so during a rollout an upgraded worker and one not yet upgraded use the
 same database — said too.
+
+**D-62 A release drives rollouts one after another and stops for a person.** *(design 20)* — Upgrading a farm meant
+starting a rollout per group and role and staying for hours while long jobs drained. → A release plans the legs once
+(per GPU group one worker with a smoke job, then the rest; the UI worker last when the core changes, else first) and the
+router starts them with the API's own rollout code. Everything is in the database. A leg starts under a lock on the
+release row that Pause/Abandon/Go back take too, so an action pressed between the driver's read and its act is never
+missed. After a router restart only an interruption between steps is resumed on its own, at most three times (D-38
+otherwise). Going back follows `last_action`, so a retry never moves a worker halfway back up again, and counts workers
+by the profile they run, not by leg status; a worker with no step of the release to say where it came from is listed,
+not moved.

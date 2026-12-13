@@ -391,6 +391,91 @@ def rollout_result(args, f, rid: int, ok=("succeeded",)):
         raise e
 
 
+# ---- releases (docs/design/20) -----------------------------------------------------------------------------------
+RELEASE_ACTIVE = ("running", "paused", "going_back")       # moving or about to: --wait waits through these
+
+
+def release_line(r: dict) -> str:
+    legs = r["back"] if r.get("last_action") == "go_back" and r.get("back") else r.get("plan") or []
+    marks = {"done": "✓", "skipped": "–", "failed": "✗", "aborted": "✗", "refused": "✗"}
+    chips = " ".join(marks.get(l.get("outcome"), "▶" if i == r["position"] and l.get("rollout_id") else "·")
+                     for i, l in enumerate(legs))
+    return (f"release #{r['id']} {r['status']}" + (" (going back)" if r.get("last_action") == "go_back" else "")
+            + f" — leg {min(r['position'] + 1, len(legs))}/{len(legs)} [{chips}]"
+            + (f" — waiting: {r['waiting']}" if r.get("waiting") else "") + (f"\n  {r['error']}" if r.get("error") else ""))
+
+
+def release_result(args, f, rid: int, ok=("succeeded",)):
+    doc = f.call("GET", f"/api/admin/releases/{rid}")
+    if getattr(args, "wait", False):
+        doc = wait_until(args, lambda: f.call("GET", f"/api/admin/releases/{rid}"),
+                         lambda r: r["status"] not in RELEASE_ACTIVE, release_line, f"release #{rid}")
+    out(args, doc, release_line(doc))
+    if getattr(args, "wait", False) and doc["status"] not in ok:
+        e = Fail(FAILED, f"release #{rid} {doc['status']}" + (" — a person's turn: `releases resume`, `releases go-back` or "
+                                                             "`releases abandon`" if doc["status"] == "stopped" else ""), doc)
+        e.printed = True
+        raise e
+
+
+def the_release(f, rid) -> int:
+    if rid is not None:
+        return rid
+    rows = f.call("GET", "/api/admin/releases", query={"limit": 1})
+    if not rows:
+        raise Fail(NOT_FOUND, "no releases yet")
+    return rows[0]["id"]
+
+
+def cmd_release_start(args):
+    f = connect(args)
+    profiles = f.call("GET", "/api/admin/profiles")
+    body = {"gpu_profile_id": pick(profiles, args.gpu_profile, "profile")["id"], "options": {}}
+    if args.ui_profile:
+        body["ui_profile_id"] = pick(profiles, args.ui_profile, "profile")["id"]
+    if args.group:
+        gs = f.call("GET", "/api/admin/groups")
+        body["group_ids"] = [pick(gs, g, "group")["id"] for g in args.group]
+    if args.ui_order:
+        body["ui_order"] = args.ui_order
+    for k in ("window", "drain_timeout", "start_timeout", "verify_timeout"):
+        if getattr(args, k) is not None:
+            body["options"][k] = getattr(args, k)
+    if args.restart:
+        body["options"]["restart"] = True
+    plan = f.call("POST", "/api/admin/releases/preview", body)
+    if not args.json:
+        print(f"plan (UI worker {plan['ui_order']}{': ' + plan['ui_order_why'] if plan.get('ui_order_why') else ''}):",
+              file=sys.stderr)
+        for i, leg in enumerate(plan["plan"]):
+            print(f"  {i + 1}. {leg['group'] or 'UI worker'} — {'one worker first, with a smoke job' if leg['kind'] == 'canary' else 'the rest'}",
+                  file=sys.stderr)
+        for w in plan["workers"]:
+            if w.get("words"):
+                print(f"warning: {w['words']}", file=sys.stderr)
+    confirm(args, "start this release (legs one after another; it stops for a person if anything fails)")
+    r = f.call("POST", "/api/admin/releases", body)
+    release_result(args, f, r["id"])
+
+
+def cmd_release_status(args):
+    f = connect(args)
+    release_result(args, f, the_release(f, args.id))
+
+
+def release_action(action: str, ok, ask: str | None = None):
+    def cmd(args):
+        f = connect(args)
+        rid = the_release(f, args.id)
+        if ask:
+            confirm(args, ask.format(rid=rid))
+        r = f.call("POST", f"/api/admin/releases/{rid}/{action}")
+        if action == "go-back" and r.get("not_moved") and not args.json:
+            print(f"not moved (no step of this release says where they came from): {', '.join(r['not_moved'])}", file=sys.stderr)
+        release_result(args, f, rid, ok=ok)
+    return cmd
+
+
 def cmd_rollouts_list(args):
     doc = connect(args).call("GET", "/api/admin/rollouts", query={"limit": args.limit})
     out(args, doc, "\n".join(rollout_line(r) for r in doc) or "no rollouts")
@@ -695,6 +780,34 @@ def parser() -> argparse.ArgumentParser:
         if name == "abort":
             sp.add_argument("--yes", action="store_true", help="do not ask")
         waiting(sp, what="the rollout ends")
+
+    release = sub.add_parser("releases", help="releases: rollouts driven one after another (admin)",
+                             parents=[common]).add_subparsers(dest="releases_cmd", metavar="action")
+    sp = add("start", cmd_release_start, "every GPU group one worker first, then the rest, then the UI worker(s)", release)
+    sp.add_argument("--gpu-profile", required=True, help="the GPU workers' target (name or id)")
+    sp.add_argument("--ui-profile", help="the UI worker's target (name or id); none: the UI worker stays")
+    sp.add_argument("--group", action="append", help="only these groups (repeatable; default: every group)")
+    sp.add_argument("--ui-order", choices=["first", "last"], help="default: last when the core changes, else first")
+    sp.add_argument("--window", type=int, default=None, help="workers at a time in a group's rest leg (default 1)")
+    for k in ("drain", "start", "verify"):
+        sp.add_argument(f"--{k}-timeout", type=float, default=None, help=f"seconds for the {k} phase")
+    sp.add_argument("--restart", action="store_true", help="restart even workers that already run the target")
+    sp.add_argument("--yes", action="store_true", help="do not ask")
+    waiting(sp, what="the release ends or stops for a person")
+    sp = add("status", cmd_release_status, "the latest release (or ID)", release)
+    sp.add_argument("id", type=int, nargs="?")
+    waiting(sp, what="the release ends or stops for a person")
+    for name, help_, ok, ask in (
+            ("pause", "let the running leg finish, start no other", ("paused",), None),
+            ("resume", "go on — a stopped leg goes again, in the direction it was going", ("succeeded", "gone_back"), None),
+            ("go-back", "every worker on a target of it back to what it ran before", ("gone_back",),
+             "move every worker that runs a target of release #{rid} back to what it ran before"),
+            ("abandon", "end it where it is (a running leg is aborted)", ("abandoned",), "abandon release #{rid}")):
+        sp = add(name, release_action(name, ok, ask), help_, release)
+        sp.add_argument("id", type=int, nargs="?")
+        if ask:
+            sp.add_argument("--yes", action="store_true", help="do not ask")
+        waiting(sp, what="it ends")
 
     builds = sub.add_parser("builds", help="artifact builds on the control plane (admin)", parents=[common]).add_subparsers(dest="builds_cmd", metavar="action")
     add("recipes", cmd_builds_recipes, "is the builder up, which recipes it has", builds)

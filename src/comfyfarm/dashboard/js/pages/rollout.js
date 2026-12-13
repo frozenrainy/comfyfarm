@@ -41,7 +41,7 @@ export function rollout(root, { refresh }) {
   let builds = [];
   const packInfo = h("p", { class: "muted small" }), packUpload = h("div");
   const ARCHIVES = ".zip,.tar.gz,.tgz,.tar";
-  const active = h("div");
+  const active = h("div"), releaseCard = h("div");
   const instT = table([[t("Worker")], [t("Instance")], [t("Profile")], [t("Badge")], [t("Rev")], [t("Running")], [t("Restart via")], ["", "actions"]]);
   // profiles: several can be deleted at once (D-47) — a deleted one is archived; it stays only while in use
   const profSel = new Set(), profBulk = h("div");
@@ -95,8 +95,71 @@ export function rollout(root, { refresh }) {
     if (left.length) alert(t("Started, with warnings:") + "\n\n" + left.join("\n"));
   }, { cls: "primary" });
 
+  // ---- releases (docs/design/20): every group one worker first, then the rest, then the next — driven by the router
+  const releaseBtn = button(t("New release"), async () => {
+    const gpuP = profiles.filter((p) => !(p.flags || []).includes("--cpu")), uiP = profiles.filter((p) => (p.flags || []).includes("--cpu"));
+    if (!gpuP.length) return toast(t("needs a GPU profile — From a recipe first"), true);
+    const newest = (l) => String(l.reduce((a, b) => (b.id > a.id ? b : a)).id);
+    const v = await formDialog(t("Start a release"), [
+      { name: "gpu", label: t("GPU workers' target"), type: "select", value: newest(gpuP), options: gpuP.map((p) => ({ value: String(p.id), label: p.name })) },
+      { name: "ui", label: t("UI worker's target"), type: "select", value: uiP.length ? newest(uiP) : "",
+        options: [{ value: "", label: t("— the UI worker stays as it is —") }, ...uiP.map((p) => ({ value: String(p.id), label: p.name }))] },
+      { name: "order", label: t("UI worker"), type: "select", value: "", options: [
+        { value: "", label: t("automatic — last when the core changes, else first") }, { value: "first", label: t("first") }, { value: "last", label: t("last") }] },
+      { name: "window", label: t("Workers at a time after the first of each group"), type: "number", value: 1, min: 1 },
+      { name: "start", label: t("Wait for the new version at most (minutes)"), type: "number", value: 15, min: 1 },
+    ], t("Show the plan"));
+    if (!v) return;
+    const body = { gpu_profile_id: Number(v.gpu), ...(v.ui ? { ui_profile_id: Number(v.ui) } : {}), ...(v.order ? { ui_order: v.order } : {}),
+                   options: { window: v.window || 1, start_timeout: (v.start || 15) * 60 } };
+    const plan = await act(() => api("POST", "/api/admin/releases/preview", body));
+    if (!plan) return;
+    const lines = plan.plan.map((leg, i) => `${i + 1}. ${leg.group || t("UI worker")} — ${leg.kind === "canary" ? t("one worker first, with a smoke job") : t("the rest")}`);
+    const words = plan.workers.map((w) => w.words).filter(Boolean);
+    const already = plan.workers.filter((w) => w.already).map((w) => w.worker);
+    if (!confirm([t("The release:"), ...lines, "", plan.ui_order_why ? t("UI worker {order}: {why}", { order: t(plan.ui_order), why: plan.ui_order_why }) : "",
+                  already.length ? t("Already on the target (left out): {names}", { names: already.join(", ") }) : "",
+                  ...(words.length ? ["", t("Before you start — the user database:"), ...words] : []), "",
+                  t("It goes on by itself and stops for you if anything fails. Start?")].filter((x, i, a) => x !== "" || a[i - 1] !== "").join("\n"))) return;
+    await act(() => api("POST", "/api/admin/releases", body), t("Release started"), refresh);
+  });
+  async function releaseAct(r, action, ask) {
+    if (ask && !confirm(ask)) return;
+    const res = await act(() => api("POST", `/api/admin/releases/${r.id}/${action}`), null, refresh);
+    if (res?.not_moved?.length) alert(t("Not moved (no step of this release says where they came from): {names}", { names: res.not_moved.join(", ") }));
+  }
+  function renderRelease(list) {
+    const r = list?.[0];
+    const recent = r && (["running", "paused", "stopped", "going_back"].includes(r.status)
+                         || (r.finished_at && Date.now() - Date.parse(r.finished_at) < 86400e3));
+    const sig = JSON.stringify(recent ? r : null);
+    if (releaseCard.dataset.v === sig) return;
+    releaseCard.dataset.v = sig;
+    if (!recent) return releaseCard.replaceChildren();
+    const back = r.last_action === "go_back";
+    const legs = (back ? r.back : r.plan) || [];
+    const LOOK = { done: "done", skipped: "pending", failed: "failed", aborted: "failed", refused: "failed" };
+    const chip = (leg, i) => pill(LOOK[leg.outcome] || (i === r.position && leg.rollout_id ? "running" : "pending"),
+      `${leg.group || t("UI worker")} · ${leg.kind === "canary" ? t("first one") : t("rest")}` + (leg.outcome === "skipped" ? ` (${t("nothing to move")})` : ""));
+    const STATE = { running: "running", going_back: "running", paused: "pending", stopped: "failed", succeeded: "done", gone_back: "done", abandoned: "pending" };
+    const buttons = [];
+    if (["running", "going_back"].includes(r.status)) buttons.push(button(t("Pause"), () => releaseAct(r, "pause")));
+    if (["paused", "stopped"].includes(r.status)) buttons.push(button(t("Resume"), () => releaseAct(r, "resume"), { cls: "primary" }));
+    if (["paused", "stopped", "succeeded"].includes(r.status))
+      buttons.push(button(r.status === "succeeded" ? t("Back to the previous version") : t("Go back"),
+        () => releaseAct(r, "go-back", t("Move every worker that runs this release's targets back to what it ran before?"))));
+    if (["running", "paused", "stopped", "going_back"].includes(r.status))
+      buttons.push(button(t("Abandon"), () => releaseAct(r, "abandon", t("Abandon release #{id}? A leg running now is aborted; workers stay where they are.", r)), { cls: "danger" }));
+    releaseCard.replaceChildren(h("div", { class: "callout" },
+      h("div", {}, pill(STATE[r.status] || "pending", t(r.status)), " ", h("strong", {}, t("Release #{id}", r)),
+        back ? h("span", { class: "muted" }, " · " + t("going back")) : "", " ", ...buttons),
+      h("div", { class: "chips" }, ...legs.map((leg, i) => [chip(leg, i), " "]).flat()),
+      r.waiting ? h("div", { class: "muted small" }, t("waiting: {why}", { why: r.waiting })) : "",
+      r.error ? h("div", { class: "err small" }, r.error) : ""));
+  }
+
   root.append(
-    h("section", {}, head(t("Rollout"), startBtn), firstStart, buildInfo, releaseInfo, banner, active, history),
+    h("section", {}, head(t("Rollout"), releaseBtn, startBtn), firstStart, buildInfo, releaseInfo, banner, releaseCard, active, history),
     h("section", {}, head(t("Instances")), h("p", { class: "muted small" },
       t("How the launcher on each host starts the worker. Badge: match = the worker runs exactly its assigned render; " +
       "differs = it runs something else (not restarted yet, or a failed start).")), instT.el),
@@ -658,12 +721,13 @@ export function rollout(root, { refresh }) {
   return {
     poll: 2000,
     async refresh() {
-      const [i, p, r, a, b, np] = await Promise.all([api("GET", "/api/admin/instances"), api("GET", "/api/admin/profiles"),
+      const [i, p, r, a, b, np, rel] = await Promise.all([api("GET", "/api/admin/instances"), api("GET", "/api/admin/profiles"),
         api("GET", "/api/admin/rollouts?limit=10"), api("GET", `/api/admin/audit/page?${qs({ offset: audit.offset, limit: AUDIT_PAGE, upto: audit.upto ?? "" })}`), api("GET", "/api/admin/builder"),
-        api("GET", "/api/admin/node-packs")]);
+        api("GET", "/api/admin/node-packs"), api("GET", "/api/admin/releases?limit=1").catch(() => [])]);
       insts = i; profiles = p; builder = b; packs = np;
       renderBuilder(b);
       renderReleases(b);
+      renderRelease(rel);
       builds = b.configured ? await api("GET", "/api/admin/builds").catch(() => []) : [];
       renderBuilds(builds);
       syncRows(packT.tbody, np, (x) => x.id, buildPack, updatePackRow);
