@@ -137,7 +137,9 @@ node pack sources, it is the builder's setting, and the dashboard cannot change 
 - The builder takes it out of the model store.
 - Each worker that has a copy drops it in the background.
 
-Jobs already running are not disturbed, because they have the model loaded. Queued jobs that name it will fail. The
+Before it asks, *Delete* says which queued or running jobs name the model (and how many of the last 500 did):
+a bounded look, answered "not known" if it takes over 4 s. Jobs already running are not disturbed, because
+they have the model loaded. Queued jobs that name it will fail. The
 same name can be added again afterwards. *Remove* on a model that never arrived only takes it off the list.
 
 The site's own *Models directory* is never touched. Only the farm's copies are removed.

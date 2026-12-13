@@ -292,11 +292,17 @@ export function models(root, { refresh }) {
         act(() => api("DELETE", `/api/admin/models/${tr._item.id}`), t("Removed"), refresh);
     }, { cls: "danger" });
     // out of the farm (docs/design/17 phase 2): the store's file and every worker's copy; the site's models stay
-    const del = button(t("Delete"), () => {
+    const del = button(t("Delete"), async () => {
       const m = tr._item;
       const where = m.groups.length ? t("the copies on the workers of {groups} go too", { groups: m.groups.map(groupName).join(", ") }) : "";
-      if (confirm(t("Delete {name} from the farm? It goes from the model store; {where}. Queued jobs that use it will fail.",
-                    { name: `${m.folder}/${m.filename}`, where: where || t("no group uses it") })))
+      // which jobs name it: the queued and running ones can fail (a bounded look, not the whole history)
+      const u = await api("GET", `/api/admin/models/${m.id}/usage`).catch(() => null);
+      const use = !u || !u.checked ? t("Whether jobs use it could not be checked ({why}).", { why: u?.why || t("no answer") })
+        : u.active.length ? t("{n} queued or running job(s) use it now (#{ids}) — the queued ones will fail.", { n: u.active.length, ids: u.active.map((x) => x.id).join(", #") })
+        : t("No queued or running job uses it.");
+      const past = u?.checked && u.recent ? " " + t("{n} of the last {of} jobs used it.", { n: u.recent, of: u.recent_of }) : "";
+      if (confirm(t("Delete {name} from the farm? It goes from the model store; {where}.", { name: `${m.folder}/${m.filename}`, where: where || t("no group uses it") })
+                  + "\n\n" + use + past))
         act(() => api("DELETE", `/api/admin/models/${m.id}`), t("Deleting — the workers drop their copies in the background"), refresh);
     }, { cls: "danger" });
     tr.groupsBtn = button(t("Groups"), () => edit(tr._item));

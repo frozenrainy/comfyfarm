@@ -5,6 +5,7 @@ asks each copy-mode host's agent for the models its group uses, in the backgroun
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,6 +25,26 @@ from ..rollout.engine import audit
 from .artifacts import worker_host
 from .builds import builder_status, read_policy, write_builder_request
 from .context import Ctx
+
+# Before a model is deleted: do jobs use it? Only the jobs that can still fail because of it (queued, running) and the
+# last ones for context — never the whole history: a farm of the same design scanned 30 days of workflows (31,846 rows,
+# 3 GB) and held its database for over two minutes. A statement timeout bounds it; past that the answer is "not known".
+USAGE_ACTIVE = ("pending", "dispatching", "running", "paused", "cancelling")
+USAGE_RECENT = 500
+USAGE_TIMEOUT_MS = 4000
+# the jobs first, then each one's workflow by its key (LATERAL): the planner must not read every payload to join them —
+# on a small table it does exactly that (a sequential scan of job_payloads, every prompt turned into text)
+USAGE_ACTIVE_SQL = ("SELECT j.id, j.status FROM (SELECT id, status FROM jobs WHERE status = ANY($3::job_status[]) "
+                    "ORDER BY id LIMIT 1000) j CROSS JOIN LATERAL (SELECT prompt FROM job_payloads WHERE job_id = j.id LIMIT 1) p "
+                    "WHERE strpos(p.prompt::text, $1) > 0 OR strpos(p.prompt::text, $2) > 0 ORDER BY j.id LIMIT 100")
+USAGE_RECENT_SQL = ("SELECT count(*) FROM (SELECT id FROM jobs WHERE NOT (status = ANY($3::job_status[])) ORDER BY id DESC "
+                    "LIMIT $4) r CROSS JOIN LATERAL (SELECT prompt FROM job_payloads WHERE job_id = r.id LIMIT 1) p "
+                    "WHERE strpos(p.prompt::text, $1) > 0 OR strpos(p.prompt::text, $2) > 0")
+
+
+def usage_needles(filename: str) -> tuple[str, str]:
+    """The file name as a JSON string, the way a workflow names it (with / and, from a Windows worker's list, \\)."""
+    return json.dumps(filename, ensure_ascii=False), json.dumps(filename.replace("/", "\\"), ensure_ascii=False)
 
 log = logging.getLogger(__name__)
 HF_URL = re.compile(r"^https://(?:huggingface\.co|hf\.co)/(?P<repo>[^/?#]+/[^/?#]+)/(?:blob|resolve)/(?P<ref>[^/?#]+)/"
@@ -341,6 +362,26 @@ def make_router(ctx: Ctx) -> APIRouter:
                 await audit(c, who, "model retried", f"{r['folder']}/{r['filename']}", request=rid)
         wake.set()
         return {"id": rid}
+
+    @api.get("/api/admin/models/{model_id}/usage")
+    async def model_usage(model_id: int, x_comfyfarm_user: str | None = Header(default=None)):
+        """Jobs that name it: queued or running now (those can fail if it goes), and how many of the last 500 did."""
+        ctx.admin(x_comfyfarm_user)
+        async with db.conn() as c:
+            r = await c.fetchrow("SELECT folder, filename FROM models WHERE id = $1", model_id)
+            if r is None:
+                raise HTTPException(404, "no such model")
+            a, b = usage_needles(r["filename"])
+            t0 = time.monotonic()
+            try:
+                async with c.transaction():
+                    await c.execute(f"SET LOCAL statement_timeout = {int(USAGE_TIMEOUT_MS)}")
+                    active = await c.fetch(USAGE_ACTIVE_SQL, a, b, list(USAGE_ACTIVE))
+                    recent = await c.fetchval(USAGE_RECENT_SQL, a, b, list(USAGE_ACTIVE), USAGE_RECENT)
+            except asyncpg.QueryCanceledError:
+                return {"checked": False, "why": f"the check took longer than {USAGE_TIMEOUT_MS / 1000:g} s — not known"}
+        return {"checked": True, "active": [{"id": x["id"], "status": x["status"]} for x in active], "recent": recent,
+                "recent_of": USAGE_RECENT, "ms": round((time.monotonic() - t0) * 1000)}
 
     @api.delete("/api/admin/models/{model_id}")
     async def delete_model(model_id: int, x_comfyfarm_user: str | None = Header(default=None)):

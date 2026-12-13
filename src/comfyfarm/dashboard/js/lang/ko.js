@@ -367,6 +367,13 @@ export default {
   "checked {when}": "확인 {when}",
   "Before you start — the user database:": "시작 전에 — 사용자 DB:",
   "Start the rollout?": "롤아웃을 시작할까요?",
+  // ---- a model's use before it is deleted ----
+  "Delete {name} from the farm? It goes from the model store; {where}.": "{name} 을(를) 팜에서 지울까요? 모델 저장소에서 빠지고, {where}.",
+  "No queued or running job uses it.": "대기·실행 중인 작업 중 이 모델을 쓰는 것은 없습니다.",
+  "Whether jobs use it could not be checked ({why}).": "이 모델을 쓰는 작업이 있는지 확인하지 못했습니다 ({why}).",
+  "no answer": "응답 없음",
+  "{n} of the last {of} jobs used it.": "최근 {of}건 중 {n}건이 이 모델을 썼습니다.",
+  "{n} queued or running job(s) use it now (#{ids}) — the queued ones will fail.": "대기·실행 중인 작업 {n}건이 지금 이 모델을 씁니다 (#{ids}) — 대기 중인 작업은 실패합니다.",
   // ---- releases (docs/design/20) ----
   "New release": "새 릴리스",
   "Start a release": "릴리스 시작",
