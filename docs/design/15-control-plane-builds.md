@@ -72,6 +72,10 @@ ComfyUI — under a small supervisor that does what the host's unit does (Restar
 RestartSec=5), and the agent's HTTP side (`restart`, `status`, `check`) with a token `init` makes. It runs as the
 workers' uid (47800): the shared storage it serves is theirs too.
 
+The agent is up before the container's own first start, so the router's first restart can meet it. A start that finds
+ComfyUI running leaves it: before 0.1.0-dev.34 both started one, the one the supervisor lost kept the port, and every
+later restart stopped only the other — the router never saw the worker go down ("the restart did nothing").
+
 - Its port is not published; only the router and the gateway (the `front` network) reach it, and its allow-list adds
   that network (`COMFYFARM_ALLOW_NETWORK`, set by the supervisor) to whatever the profile allows — a profile made for
   GPU workers allows the router's LAN address, which the container never sees.

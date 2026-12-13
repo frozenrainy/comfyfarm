@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -273,6 +274,50 @@ def test_the_supervisor_restarts_like_the_hosts_unit(tmp_path):
     sup.restart()                                                    # the router's start
     assert sup.status()["ActiveState"] == "active"
     sup.stop()
+
+
+def test_a_restart_that_meets_the_first_start_leaves_one_comfyui(tmp_path, monkeypatch):
+    """Smoke 12-13: the agent is up before the container's own first start, so the router's first restart (stop: nothing
+    to stop, then start) met it and two ComfyUIs ran. The one the supervisor lost kept the port; every later restart
+    stopped only the other, and the router never saw the worker go down."""
+    pids = tmp_path / "pids"
+    pids.mkdir()
+    script = f"import os,time; open(os.path.join({str(pids)!r}, str(os.getpid())), 'w').close(); time.sleep(60)"
+    real = subprocess.Popen
+
+    def slow(*a, **k):                                   # widens the window the two calls meet in
+        time.sleep(0.2)
+        return real(*a, **k)
+    monkeypatch.setattr(uiworker.subprocess, "Popen", slow)
+
+    def alive():
+        n = []
+        for f in pids.iterdir():
+            try:
+                os.kill(int(f.name), 0)
+                n.append(int(f.name))
+            except ProcessLookupError:
+                pass
+        return n
+    sup = uiworker.Supervisor([sys.executable, "-c", script], dict(os.environ))
+    try:
+        for _ in range(3):
+            go = threading.Barrier(2)
+            ts = [threading.Thread(target=lambda f=f: (go.wait(), f())) for f in (sup.restart, sup.start)]
+            [t.start() for t in ts]
+            [t.join(30) for t in ts]
+            deadline = time.time() + 5
+            while len(list(pids.iterdir())) < 1 and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            assert len(alive()) == 1, alive()
+        sup.restart()                                    # and a later restart replaces it: still one
+        time.sleep(0.3)
+        assert len(alive()) == 1 and sup.proc.pid in alive()
+    finally:
+        sup.stop()
+        for pid in alive():
+            os.kill(pid, signal.SIGKILL)
 
 
 def test_the_supervisor_agent_serves_only_its_instance(tmp_path):

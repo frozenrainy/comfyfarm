@@ -43,6 +43,15 @@ class Supervisor:
         self.generation = 0                     # a stop/start in between makes a pending automatic restart moot
 
     def start(self) -> None:
+        """Start it — unless it runs already. The agent is up before the container's own first start, and the router's
+        first restart (nothing to stop, then start) met it: two ComfyUIs, the one lost kept the port, and no restart after
+        that did anything (smoke 12-13). A start that finds one running started after any stop before it: it is enough."""
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is None:
+                return
+            self._spawn()
+
+    def _spawn(self) -> None:
         with self.lock:
             self.rc = None
             self.generation += 1
@@ -58,9 +67,9 @@ class Supervisor:
         if rc not in (0, 2):                    # on-failure, but not a refusal
             time.sleep(self.restart_sec)
             with self.lock:
-                if generation == self.generation:
+                if generation == self.generation:   # its process is gone, and no stop/start came: not a second one
                     self.restarts += 1
-                    self.start()
+                    self._spawn()
 
     def stop(self) -> None:
         with self.lock:
