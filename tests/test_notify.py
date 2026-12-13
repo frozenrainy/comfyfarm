@@ -92,3 +92,59 @@ async def test_a_release_that_stops_says_so_and_why(release_farm, monkeypatch):
     stop = dict(sent)["release.stopped"]
     assert stop.startswith(f"release #{rel['id']} stopped — leg 1 (g1, one worker first)") and "w1" in stop
     assert "w1 reverted" in dict(sent)["rollout.failed"]
+
+
+async def test_a_query_without_a_path_is_a_webhook(farm):
+    """Review #6: the error said "put a token in the path or query" and refused https://host?token=…"""
+    r, c = farm
+    assert (await c.put("/api/admin/settings", json={"webhook_url": "https://hooks.example.com?token=abc"}, headers=H)).status_code == 200
+
+
+async def test_a_dead_webhook_never_holds_the_others_back(farm):
+    """Review #8: one sender, each undelivered notification holding it for its retries — the rest waited minutes."""
+    r, c = farm
+    got = []
+
+    async def take(request):
+        body = await request.json()
+        got.append(body["event"])
+        return web.Response(status=500 if body["event"] == "dead" else 200)
+    app = web.Application()
+    app.router.add_post("/h", take)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = free_port()
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    try:
+        await c.put("/api/admin/settings", json={"webhook_url": f"http://127.0.0.1:{port}/h"}, headers=H)
+        r.notifier.delays = (1.0, 1.0, 1.0)
+        r.notifier.emit("dead", "x")
+        r.notifier.emit("alive", "y")
+        await asyncio.sleep(0.5)
+        assert "alive" in got and got.count("dead") == 1              # not behind the dead one's retries
+        for _ in range(60):
+            if r.notifier.down:
+                break
+            await asyncio.sleep(0.1)
+        n = got.count("dead")
+        r.notifier.emit("dead", "x")                                    # down: one try, no backoff
+        await asyncio.sleep(0.4)
+        assert got.count("dead") == n + 1
+        r.notifier.emit("alive", "y")
+        await asyncio.sleep(0.4)
+        assert not r.notifier.down                                       # back up after one that arrived
+    finally:
+        await runner.cleanup()
+
+
+async def test_an_interrupted_rollout_is_said(farm, monkeypatch):
+    """Review #5: a rollout that stops for a person after an engine error or a restart sent nothing."""
+    r, c = farm
+    sent = []
+    monkeypatch.setattr(r.notifier, "emit", lambda event, text, **d: sent.append((event, text)))
+    async with r.db.conn() as db:
+        pid = await db.fetchval("INSERT INTO profiles(name, core, venv) VALUES ('p', 'c', 'v') RETURNING id")
+        a = await db.fetchval("INSERT INTO rollouts(target_profile_id, created_by) VALUES ($1, 'x') RETURNING id", pid)
+    await r.rollout.interrupt(a, "engine error during the rollout: Boom")
+    assert sent == [("rollout.interrupted", f"rollout #{a} interrupted — engine error during the rollout: Boom; its workers "
+                                            "stay in maintenance until it is resumed or aborted")]

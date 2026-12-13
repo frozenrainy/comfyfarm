@@ -99,21 +99,34 @@ class Engine:
         self.http = httpx.AsyncClient(timeout=QUERY_TIMEOUT)
 
     # ---- loop ---------------------------------------------------------------------------------------------------
+    # an abort under way when it was interrupted says so: "interrupted" alone would lose it, and whoever resumes on its own
+    # (a release, design 20) must not undo a person's abort
+    WHILE_ABORTING = " (while aborting)"
+    INTERRUPT_SQL = ("UPDATE rollouts SET status = 'interrupted', error = $2 || CASE WHEN status = 'aborting' THEN "
+                     "' (while aborting)' ELSE '' END WHERE status IN ('running', 'aborting') AND ($1::bigint IS NULL OR id = $1) "
+                     "RETURNING id, error")
+
+    def notify_interrupted(self, rows):
+        n = getattr(self.r, "notifier", None)
+        for r in rows if n is not None else ():
+            n.emit("rollout.interrupted", f"rollout #{r['id']} interrupted — {r['error']}; its workers stay in maintenance "
+                   "until it is resumed or aborted", rollout=r["id"])
+
     async def interrupt_leftovers(self):
         """At start: a rollout that was running belongs to no task any more."""
         async with self.db.conn() as c:
-            n = await c.execute("UPDATE rollouts SET status = 'interrupted', error = 'router restarted during the rollout' "
-                                "WHERE status IN ('running', 'aborting')")
-        if n.split()[-1] != "0":
+            rows = await c.fetch(self.INTERRUPT_SQL, None, "router restarted during the rollout")
+        if rows:
             log.warning("rollout interrupted by a router restart; its workers stay in maintenance until resumed or aborted")
+        self.notify_interrupted(rows)
 
     async def interrupt(self, rid: int, why: str):
         async with self.db.conn() as c:
             async with c.transaction():
-                n = await c.execute("UPDATE rollouts SET status = 'interrupted', error = $2 WHERE id = $1 AND "
-                                    "status IN ('running', 'aborting')", rid, why)
-                if n.split()[-1] != "0":
-                    await audit(c, "rollout engine", "rollout interrupted", f"rollout #{rid}", error=why)
+                rows = await c.fetch(self.INTERRUPT_SQL, rid, why)
+                if rows:
+                    await audit(c, "rollout engine", "rollout interrupted", f"rollout #{rid}", error=rows[0]["error"])
+        self.notify_interrupted(rows)
 
     async def run(self):
         await self.interrupt_leftovers()

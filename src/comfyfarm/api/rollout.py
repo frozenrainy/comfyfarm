@@ -816,6 +816,5 @@ def make_router(ctx: Ctx) -> APIRouter:
 
     # what a release (docs/design/20) starts its legs with — the same code as the API's, never a copy of it
     router.rollout_ops = SimpleNamespace(create=create_rollout, abort=abort_in, running_profile=running_profile,
-                                         check_assignment=check_assignment, db_change=db_change, db_words=db_words,
-                                         inst_row=inst_row, rollout_doc=rollout_doc, steps_sql=STEPS)
+                                         db_change=db_change, db_words=db_words, inst_row=inst_row)
     return api

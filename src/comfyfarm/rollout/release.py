@@ -36,7 +36,6 @@ class Releases:
         self.r = router
         self.db = router.db
         self.poll = 3.0
-        self.hooks: list = []            # async callables (event, release id, detail) — notifications (design 20, ⑥)
 
     @property
     def ops(self):
@@ -49,11 +48,6 @@ class Releases:
                      "leg done": f"leg {detail.get('leg')} done", "stopped": f"stopped — {detail.get('error', '')}",
                      "going back": "going back", "abandoned": "abandoned", "succeeded": "succeeded", "gone_back": "gone back"}
             n.emit("release." + event.replace(" ", "_"), f"release #{rid} {words.get(event, event)}", release=rid, **detail)
-        for h in list(self.hooks):
-            try:
-                await h(event, rid, detail)
-            except Exception as e:       # a notification never stops a release
-                log.warning("release #%s: notification %s failed: %s", rid, event, type(e).__name__)
 
     # ---- loop ---------------------------------------------------------------------------------------------------
     async def run(self):
@@ -116,6 +110,12 @@ class Releases:
         out (unless options.restart); back, only a worker that still runs a target of this release goes."""
         targets = {v for v in (rel["targets"] or {}).values() if v}
         restart = bool((rel["options"] or {}).get("restart"))
+        # moved to this leg's target by this release already (an earlier leg — a group's first worker is in its rest
+        # leg's pool too — or an earlier try): never again, even with restart: a second step target → target would be
+        # what going back reads as where it came from
+        moved = {r["worker_id"] for r in await c.fetch(
+            "SELECT s.worker_id FROM rollout_steps s JOIN rollouts ro ON ro.id = s.rollout_id WHERE ro.release_id = $1 "
+            "AND s.status = 'done' AND s.to_profile_id = $2", rel["id"], leg["to"])} if key == "plan" else set()
         go, left = [], []
         for wid in leg.get("pool") or []:
             w = await c.fetchrow("SELECT id, name, enabled, deleted_at, current_job_id FROM workers WHERE id = $1", wid)
@@ -127,7 +127,9 @@ class Releases:
                 left.append({"worker_id": wid, "worker": w["name"], "why": "no instance configuration"})
                 continue
             running = await self.ops.running_profile(c, wid, inst)
-            if key == "plan" and running == leg["to"] and not restart:
+            if wid in moved:
+                left.append({"worker_id": wid, "worker": w["name"], "why": "moved by an earlier leg of this release"})
+            elif key == "plan" and running == leg["to"] and not restart:
                 left.append({"worker_id": wid, "worker": w["name"], "why": "already runs the target"})
             elif key == "back" and running not in targets:
                 left.append({"worker_id": wid, "worker": w["name"], "why": "no longer runs a target of this release"})
@@ -135,8 +137,21 @@ class Releases:
                 go.append(dict(w))
         return go, left
 
+    async def wait_for(self, c, rel, key: str, legs: list[dict], why: str, actor: str) -> list:
+        """Waiting: said once (audited when it starts), not written again every few seconds."""
+        if rel["waiting"] != why:
+            if rel["waiting"] is None:
+                await audit(c, actor, "release waiting", f"release #{rel['id']}", why=why)
+            await self.save(c, rel["id"], key, legs, waiting=why)
+        return []
+
     async def start_leg(self, c, rel, key: str, legs: list[dict], pos: int, actor: str) -> list:
         rid, leg = rel["id"], legs[pos]
+        # another rollout (at most one runs at a time): wait — before planning anything, which reads every worker's
+        # profile and the store
+        busy = await c.fetchval("SELECT id FROM rollouts WHERE status IN ('running', 'aborting', 'interrupted') LIMIT 1")
+        if busy is not None:
+            return await self.wait_for(c, rel, key, legs, f"rollout #{busy} is active — this release waits for it to end", actor)
         go, left = await self.leg_workers(c, rel, key, leg)
         if leg.get("kind") == "canary" and go:
             go = sorted(go, key=lambda w: (w["current_job_id"] is not None, w["name"]))[:1]     # idle first
@@ -147,7 +162,7 @@ class Releases:
             await audit(c, actor, "release leg skipped", f"release #{rid}", leg=pos + 1, why="nobody to move")
             return []
         opts = rel["options"] or {}
-        options = {k: opts[k] for k in ("drain_timeout", "start_timeout", "verify_timeout", "observe_timeout") if k in opts}
+        options = {k: v for k, v in opts.items() if k.endswith("_timeout")}
         options["smoke"] = leg.get("kind") == "canary" or bool(opts.get("smoke_all"))
         if opts.get("restart"):
             options["restart"] = True
@@ -158,11 +173,9 @@ class Releases:
                     c, f"release #{rid} ({rel['created_by']})", leg["to"], [w["id"] for w in go], None, window, options,
                     release=(rid, pos), actor=actor)
         except HTTPException as e:
-            if e.status_code == 409:                        # another rollout runs (started by hand): wait for it
-                if rel["waiting"] is None:
-                    await audit(c, actor, "release waiting", f"release #{rid}", why=str(e.detail))
-                await self.save(c, rid, key, legs, waiting="another rollout is active — this release waits for it to end")
-                return []
+            if e.status_code == 409:                        # one started between the look and the start: wait for it
+                return await self.wait_for(c, rel, key, legs, "another rollout is active — this release waits for it to end",
+                                           actor)
             leg["outcome"], leg["error"] = "refused", str(e.detail)
             return await self.stop(c, rel, key, legs, f"{leg_name(leg, pos)} could not start: {e.detail}", actor)
         leg.update(rollout_id=rollout_id, workers=[w["id"] for w in go], warnings=warnings)
@@ -175,6 +188,7 @@ class Releases:
         rid, leg = rel["id"], legs[pos]
         ro = await c.fetchrow("SELECT status, error FROM rollouts WHERE id = $1", leg["rollout_id"])
         st = ro["status"] if ro else "failed"
+        aborting = bool(ro and (ro["error"] or "").endswith(" (while aborting)"))
         if st in ("running", "aborting"):
             return []
         if st == "succeeded":
@@ -193,7 +207,7 @@ class Releases:
             # D-38: only an interruption between steps is resumed on its own (nothing was half done), a few times
             flight = await c.fetch("SELECT w.name, s.status FROM rollout_steps s JOIN workers w ON w.id = s.worker_id "
                                    "WHERE s.rollout_id = $1 AND s.status = ANY($2::text[])", leg["rollout_id"], list(IN_FLIGHT))
-            if not flight and rel["auto_resumes"] < MAX_AUTO_RESUMES:
+            if not flight and not aborting and rel["auto_resumes"] < MAX_AUTO_RESUMES:
                 await c.execute("UPDATE rollouts SET status = 'running', error = NULL WHERE id = $1 AND status = 'interrupted'",
                                 leg["rollout_id"])
                 await c.execute("UPDATE releases SET auto_resumes = auto_resumes + 1 WHERE id = $1", rid)
@@ -202,6 +216,7 @@ class Releases:
                 return []
             why = (f"{leg_name(leg, pos)}: rollout #{leg['rollout_id']} was interrupted while "
                    + (", ".join(f"{r['name']} was {r['status']}" for r in flight) if flight
+                      else "someone was aborting it" if aborting
                       else f"between steps, after {MAX_AUTO_RESUMES} resumes already")
                    + " — resume or abort that rollout, then resume the release")
             return await self.stop(c, rel, key, legs, why, actor)

@@ -712,20 +712,19 @@ def venv_inputs(recipe: dict, role: str, requirements: list[str], extra: list[st
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()
 
 
-STABLE_REF = re.compile(r"^v(\d+\.\d+\.\d+)$")
 CORE_VERSION = re.compile(r"""^__version__\s*=\s*["']([^"']+)["']""", re.M)
 
 
 def check_core_version(core: str, ref: str) -> None:
     """A release tag vX.Y.Z must be the release it says (comfyui_version.py) — a tag that moved to other code is
     refused before anything is published. Refs that are not release tags (a commit) are not checked."""
-    m = STABLE_REF.match(ref or "")
+    from .upstream import version
     path = os.path.join(core, "comfyui_version.py")
-    if not m or not os.path.isfile(path):
+    if not version(ref) or not os.path.isfile(path):
         return
     with open(path) as f:
         v = CORE_VERSION.search(f.read(4096))
-    if v and v.group(1) != m.group(1):
+    if v and v.group(1) != ref[1:]:
         raise Refused(f"ComfyUI {ref}: its comfyui_version.py says {v.group(1)} — not that release")
 
 

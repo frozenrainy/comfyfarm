@@ -27,7 +27,7 @@ SETTINGS = {
                              "line); empty: off. Often carries a token: the audit log never shows it"),
 }
 SECRET_SETTINGS = {"webhook_url"}                   # recorded as (set)/(cleared), never their value (D-59)
-WEBHOOK = re.compile(r"^https?://[^\s/?#@]+(:[0-9]{1,5})?(/[^\s]*)?$")
+WEBHOOK = re.compile(r"^https?://[^\s/?#@]+(:[0-9]{1,5})?([/?][^\s]*)?$")
 
 
 def check_setting(k: str, v):

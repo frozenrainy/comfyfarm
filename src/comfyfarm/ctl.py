@@ -405,11 +405,12 @@ def release_line(r: dict) -> str:
             + (f" — waiting: {r['waiting']}" if r.get("waiting") else "") + (f"\n  {r['error']}" if r.get("error") else ""))
 
 
-def release_result(args, f, rid: int, ok=("succeeded",)):
+def release_result(args, f, rid: int, ok=("succeeded",), moving=RELEASE_ACTIVE):
+    """--wait: until the status leaves `moving` (pause: running/going back — a paused release is the end of it)."""
     doc = f.call("GET", f"/api/admin/releases/{rid}")
     if getattr(args, "wait", False):
         doc = wait_until(args, lambda: f.call("GET", f"/api/admin/releases/{rid}"),
-                         lambda r: r["status"] not in RELEASE_ACTIVE, release_line, f"release #{rid}")
+                         lambda r: r["status"] not in moving, release_line, f"release #{rid}")
     out(args, doc, release_line(doc))
     if getattr(args, "wait", False) and doc["status"] not in ok:
         e = Fail(FAILED, f"release #{rid} {doc['status']}" + (" — a person's turn: `releases resume`, `releases go-back` or "
@@ -463,7 +464,7 @@ def cmd_release_status(args):
     release_result(args, f, the_release(f, args.id))
 
 
-def release_action(action: str, ok, ask: str | None = None):
+def release_action(action: str, ok, ask: str | None = None, moving=RELEASE_ACTIVE):
     def cmd(args):
         f = connect(args)
         rid = the_release(f, args.id)
@@ -472,7 +473,7 @@ def release_action(action: str, ok, ask: str | None = None):
         r = f.call("POST", f"/api/admin/releases/{rid}/{action}")
         if action == "go-back" and r.get("not_moved") and not args.json:
             print(f"not moved (no step of this release says where they came from): {', '.join(r['not_moved'])}", file=sys.stderr)
-        release_result(args, f, rid, ok=ok)
+        release_result(args, f, rid, ok=ok, moving=moving)
     return cmd
 
 
@@ -797,13 +798,14 @@ def parser() -> argparse.ArgumentParser:
     sp = add("status", cmd_release_status, "the latest release (or ID)", release)
     sp.add_argument("id", type=int, nargs="?")
     waiting(sp, what="the release ends or stops for a person")
-    for name, help_, ok, ask in (
-            ("pause", "let the running leg finish, start no other", ("paused",), None),
-            ("resume", "go on — a stopped leg goes again, in the direction it was going", ("succeeded", "gone_back"), None),
+    for name, help_, ok, ask, moving in (
+            ("pause", "let the running leg finish, start no other", ("paused",), None, ("running", "going_back")),
+            ("resume", "go on — a stopped leg goes again, in the direction it was going", ("succeeded", "gone_back"), None,
+             RELEASE_ACTIVE),
             ("go-back", "every worker on a target of it back to what it ran before", ("gone_back",),
-             "move every worker that runs a target of release #{rid} back to what it ran before"),
-            ("abandon", "end it where it is (a running leg is aborted)", ("abandoned",), "abandon release #{rid}")):
-        sp = add(name, release_action(name, ok, ask), help_, release)
+             "move every worker that runs a target of release #{rid} back to what it ran before", RELEASE_ACTIVE),
+            ("abandon", "end it where it is (a running leg is aborted)", ("abandoned",), "abandon release #{rid}", ())):
+        sp = add(name, release_action(name, ok, ask, moving), help_, release)
         sp.add_argument("id", type=int, nargs="?")
         if ask:
             sp.add_argument("--yes", action="store_true", help="do not ask")

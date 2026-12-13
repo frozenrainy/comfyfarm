@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from ..rollout.engine import audit, profile_doc
 from ..rollout.release import ACTIVE, DRIVEN, legs_of
 from .context import Ctx
+from .rollout import OPTION_KEYS as ROLLOUT_OPTIONS
 
 
 class ReleaseIn(BaseModel):
@@ -19,8 +20,9 @@ class ReleaseIn(BaseModel):
     options: dict = {}                          # window, drain_timeout, start_timeout, verify_timeout, smoke_all, restart
 
 
-OPTION_KEYS = {"window": int, "drain_timeout": (int, float), "start_timeout": (int, float), "verify_timeout": (int, float),
-               "observe_timeout": (int, float), "smoke_all": bool, "restart": bool}
+# the rollouts' own timeouts (one list: a release passes them to every leg), and the release's
+OPTION_KEYS = {**{k: v for k, v in ROLLOUT_OPTIONS.items() if k.endswith("_timeout")},
+               "window": int, "smoke_all": bool, "restart": bool}
 
 
 def iso(t):
@@ -264,8 +266,8 @@ def make_router(ctx: Ctx) -> APIRouter:
                 came = {}                                    # worker → (from, to) of its latest done step in this release
                 for s in await c.fetch("SELECT s.worker_id, s.from_profile_id, s.to_profile_id FROM rollout_steps s "
                                        "JOIN rollouts ro ON ro.id = s.rollout_id WHERE ro.release_id = $1 AND s.status = 'done' "
-                                       "ORDER BY s.id", rid):
-                    came[s["worker_id"]] = (s["from_profile_id"], s["to_profile_id"])
+                                       "AND s.from_profile_id IS DISTINCT FROM s.to_profile_id ORDER BY s.id", rid):
+                    came[s["worker_id"]] = (s["from_profile_id"], s["to_profile_id"])     # a move, not a restart in place
                 order, seen, unknown = [], set(), []
                 for leg in reversed(r["plan"] or []):        # back in the reverse order: what went last comes back first
                     for wid in leg.get("pool") or []:

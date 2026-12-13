@@ -155,14 +155,12 @@ class Builder:
                 row["built"] = f"comfyui-{str(row.get('tag', ''))[1:]}" in built
         return doc
 
-    def refresh_upstream(self, force: bool = False) -> dict:
+    def refresh_upstream(self) -> dict:
         """Every recipe's repository listed once (recipes sharing one are listed together); the answer is
-        status/upstream.json, which the policy carries to the router."""
+        status/upstream.json, which the policy carries to the router. Asked again within a minute: the last answer."""
         with self.upstream_lock:
             last = self.upstream_state()
-            if last and not force:
-                return last
-            if last and force and time.time() - last.get("at", 0) < UPSTREAM_AGAIN:
+            if last and time.time() - last.get("at", 0) < UPSTREAM_AGAIN:
                 return last
             built = set(publish.ready(self.art, "core")) if self.art and os.path.isdir(self.art) else set()
             out, by_repo = {}, {}
@@ -320,7 +318,7 @@ class Builder:
             if req.get("kind") == "resolve":
                 st.update(self.resolve(req))
             elif req.get("kind") == "upstream":
-                doc = self.refresh_upstream(force=True)
+                doc = self.refresh_upstream()
                 st.update(recipes=len(doc.get("recipes") or {}), checked=doc.get("checked"))
             elif req.get("kind") == "build":
                 st.update(self.build(rid, req))
@@ -657,7 +655,7 @@ class Builder:
                 try:
                     last = self.upstream_state()
                     if not last or time.time() - last.get("at", 0) >= UPSTREAM_EVERY:
-                        self.refresh_upstream(force=True)
+                        self.refresh_upstream()
                 except Exception as e:                   # never stop looking because one look failed
                     say(f"releases: {type(e).__name__}: {e}")
                 time.sleep(300)

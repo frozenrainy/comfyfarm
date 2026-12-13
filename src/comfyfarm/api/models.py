@@ -34,8 +34,8 @@ USAGE_RECENT = 500
 USAGE_TIMEOUT_MS = 4000
 # the jobs first, then each one's workflow by its key (LATERAL): the planner must not read every payload to join them —
 # on a small table it does exactly that (a sequential scan of job_payloads, every prompt turned into text)
-USAGE_ACTIVE_SQL = ("SELECT j.id, j.status FROM (SELECT id, status FROM jobs WHERE status = ANY($3::job_status[]) "
-                    "ORDER BY id LIMIT 1000) j CROSS JOIN LATERAL (SELECT prompt FROM job_payloads WHERE job_id = j.id LIMIT 1) p "
+USAGE_ACTIVE_SQL = ("SELECT j.id, j.status FROM (SELECT id, status FROM jobs WHERE status = ANY($3::job_status[])) j "
+                    "CROSS JOIN LATERAL (SELECT prompt FROM job_payloads WHERE job_id = j.id LIMIT 1) p "
                     "WHERE strpos(p.prompt::text, $1) > 0 OR strpos(p.prompt::text, $2) > 0 ORDER BY j.id LIMIT 100")
 USAGE_RECENT_SQL = ("SELECT count(*) FROM (SELECT id FROM jobs WHERE NOT (status = ANY($3::job_status[])) ORDER BY id DESC "
                     "LIMIT $4) r CROSS JOIN LATERAL (SELECT prompt FROM job_payloads WHERE job_id = r.id LIMIT 1) p "

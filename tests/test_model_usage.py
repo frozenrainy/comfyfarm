@@ -90,3 +90,16 @@ async def test_the_check_stays_fast_with_a_long_history(farm):
     assert "Seq Scan on job_payloads" not in plan, plan                   # each workflow by its key, not all of them
     assert took < max(1.0, whole / 3), (took, whole)                       # well under reading the whole history
     print(f"usage check {took * 1000:.0f} ms (server {u['ms']} ms) vs reading every workflow {whole * 1000:.0f} ms")
+
+
+async def test_every_queued_job_is_looked_at_not_the_first_thousand(farm):
+    """Review #4: only the oldest 1,000 active jobs were read and the answer still said "checked"."""
+    r, c = farm
+    mid = await add_model(r, "loras", "late.safetensors")
+    async with r.db.conn() as db:
+        await db.execute("INSERT INTO jobs(prompt_id, status, priority, owner) SELECT gen_random_uuid(), 'pending', 0, 'alice' "
+                         "FROM generate_series(1, 1100)")
+        await db.execute("INSERT INTO job_payloads(job_id, prompt) SELECT id, '{\"1\": {\"inputs\": {}}}'::jsonb FROM jobs")
+        late = await add_job(db, "pending", ckpt("late.safetensors"))
+    u = (await c.get(f"/api/admin/models/{mid}/usage", headers=H)).json()
+    assert u["checked"] and [x["id"] for x in u["active"]] == [late], u

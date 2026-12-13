@@ -271,9 +271,19 @@ async def test_a_rollout_started_by_hand_holds_the_next_leg(farm):
     rel = await release(farm, group_ids=[farm["groups"]["g2"]])
     manual = (await api.post("/api/admin/rollouts", headers=H, json={"profile_id": p["p1"], "worker_ids": [h["w1"].wid],
                                                                      "options": {**FAST, "restart": True}})).json()["id"]
-    await farm["r"].releases.step(rel["id"])
+    planned = []
+    real = farm["r"].rollout_ops.running_profile
+
+    async def counting(*a, **k):
+        planned.append(1)
+        return await real(*a, **k)
+    farm["r"].rollout_ops.running_profile = counting
+    for _ in range(5):                                                # waiting: nothing is planned again and again
+        await farm["r"].releases.step(rel["id"])
+    farm["r"].rollout_ops.running_profile = real
     st = await get(farm, rel["id"])
-    assert st["waiting"] and "another rollout" in st["waiting"] and st["plan"][0].get("rollout_id") is None
+    assert st["waiting"] == f"rollout #{manual} is active — this release waits for it to end" and planned == []
+    assert st["plan"][0].get("rollout_id") is None
     for _ in range(150):
         if (await api.get(f"/api/admin/rollouts/{manual}", headers=H)).json()["status"] != "running":
             break
@@ -311,3 +321,66 @@ def test_the_command_line_names_its_releases_apart_from_the_hold():
                              "plan": [{"outcome": "done"}, {"outcome": "failed", "rollout_id": 9}, {}],
                              "error": "leg 2 (g1, the rest): rollout #9 failed"})
     assert line.startswith("release #3 stopped — leg 2/3 [✓ ✗ ·]") and "rollout #9 failed" in line
+
+
+async def test_with_restart_a_groups_first_worker_is_moved_once_and_goes_back_too(farm):
+    """Review #1: the first worker of a group is in its rest leg's pool too; with restart it went again (target →
+    target), and going back read that step as where it came from — it stayed on the target."""
+    h = farm["hosts"]
+    rel = await release(farm, group_ids=[farm["groups"]["g1"]], ui_profile_id=None, options={**FAST, "restart": True})
+    done = await drive(farm, rel["id"], lambda x: x["status"] in ("succeeded", "stopped"))
+    assert done["status"] == "succeeded" and h["w1"].restarts == 1 and h["w2"].restarts == 1
+    assert {s["why"] for s in done["plan"][1]["skipped"]} == {"moved by an earlier leg of this release"}
+    await farm["api"].post(f"/api/admin/releases/{rel['id']}/go-back", headers=H)
+    back = await drive(farm, rel["id"], lambda x: x["status"] in ("gone_back", "stopped"))
+    assert back["status"] == "gone_back"
+    b = await badges(farm)
+    assert b["w1"][0] == b["w2"][0] == "p1", b
+
+
+async def test_an_abort_interrupted_by_a_restart_is_never_resumed_on_its_own(farm, monkeypatch):
+    """Review #2: an interrupted rollout that was being aborted must not be turned back to running by the release."""
+    r = farm["r"]
+
+    async def nothing(*a, **k):
+        return None
+    monkeypatch.setattr(r.rollout, "next_step", nothing)
+    rel = await release(farm)
+    await r.releases.step(rel["id"])
+    roid = (await get(farm, rel["id"]))["plan"][0]["rollout_id"]
+    async with r.db.conn() as c:
+        await c.execute("UPDATE rollouts SET status = 'aborting' WHERE id = $1", roid)      # a person pressed Abort
+    await r.rollout.interrupt_leftovers()                                                  # … and the router restarted
+    async with r.db.conn() as c:
+        ro = await c.fetchrow("SELECT status, error FROM rollouts WHERE id = $1", roid)
+    assert ro["status"] == "interrupted" and ro["error"].endswith("(while aborting)")
+    await r.releases.step(rel["id"])
+    st = await get(farm, rel["id"])
+    assert st["status"] == "stopped" and "someone was aborting it" in st["error"] and st["auto_resumes"] == 0
+    async with r.db.conn() as c:
+        assert await c.fetchval("SELECT status FROM rollouts WHERE id = $1", roid) == "interrupted"
+
+
+def test_pause_wait_ends_when_paused():
+    """Review #3: `releases pause --wait` waited for a paused release to leave 'paused' — until its timeout."""
+    import time as _t
+    from comfyfarm import ctl
+    calls = []
+
+    class F:
+        def call(self, method, path, body=None, query=None):
+            calls.append(path)
+            if path == "/api/admin/releases":
+                return [{"id": 4}]
+            return {"id": 4, "status": "paused", "last_action": "advance", "position": 0, "plan": [{}], "waiting": None,
+                    "error": None}
+    args = ctl.parser().parse_args(["releases", "pause", "--wait", "--wait-timeout", "2", "--json"])   # as typed
+    args.poll = 0.01
+    real_connect = ctl.connect
+    ctl.connect = lambda a: F()
+    t0 = _t.monotonic()
+    try:
+        args.fn(args)
+    finally:
+        ctl.connect = real_connect
+    assert _t.monotonic() - t0 < 1.0 and "/api/admin/releases/4/pause" in calls
