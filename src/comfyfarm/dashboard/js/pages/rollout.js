@@ -117,7 +117,7 @@ export function rollout(root, { refresh }) {
     const lines = plan.plan.map((leg, i) => `${i + 1}. ${leg.group || t("UI worker")} — ${leg.kind === "canary" ? t("one worker first, with a smoke job") : t("the rest")}`);
     const words = plan.workers.map((w) => w.words).filter(Boolean);
     const already = plan.workers.filter((w) => w.already).map((w) => w.worker);
-    if (!confirm([t("The release:"), ...lines, "", plan.ui_order_why ? t("UI worker {order}: {why}", { order: t(plan.ui_order), why: plan.ui_order_why }) : "",
+    if (!confirm([t("The release:"), ...lines, "", plan.ui_order_why ? t("UI worker {order}: {why}", { order: t(plan.ui_order), why: t(plan.ui_order_why) }) : "",
                   already.length ? t("Already on the target (left out): {names}", { names: already.join(", ") }) : "",
                   ...(words.length ? ["", t("Before you start — the user database:"), ...words] : []), "",
                   t("It goes on by itself and stops for you if anything fails. Start?")].filter((x, i, a) => x !== "" || a[i - 1] !== "").join("\n"))) return;
@@ -139,7 +139,8 @@ export function rollout(root, { refresh }) {
     const back = r.last_action === "go_back";
     const legs = (back ? r.back : r.plan) || [];
     const LOOK = { done: "done", skipped: "pending", failed: "failed", aborted: "failed", refused: "failed" };
-    const chip = (leg, i) => pill(LOOK[leg.outcome] || (i === r.position && leg.rollout_id ? "running" : "pending"),
+    const RO = { succeeded: "done", failed: "failed", aborted: "failed", interrupted: "failed", running: "running", aborting: "running" };
+    const chip = (leg, i) => pill(LOOK[leg.outcome] || (leg.rollout_id ? RO[leg.rollout_status] || "running" : "pending"),
       `${leg.group || t("UI worker")} · ${leg.kind === "canary" ? t("first one") : t("rest")}` + (leg.outcome === "skipped" ? ` (${t("nothing to move")})` : ""));
     const STATE = { running: "running", going_back: "running", paused: "pending", stopped: "failed", succeeded: "done", gone_back: "done", abandoned: "pending" };
     const buttons = [];
@@ -152,7 +153,7 @@ export function rollout(root, { refresh }) {
       buttons.push(button(t("Abandon"), () => releaseAct(r, "abandon", t("Abandon release #{id}? A leg running now is aborted; workers stay where they are.", r)), { cls: "danger" }));
     releaseCard.replaceChildren(h("div", { class: "callout" },
       h("div", {}, pill(STATE[r.status] || "pending", t(r.status)), " ", h("strong", {}, t("Release #{id}", r)),
-        back ? h("span", { class: "muted" }, " · " + t("going back")) : "", " ", ...buttons),
+        r.status === "going_back" ? h("span", { class: "muted" }, " · " + t("going back")) : "", " ", ...buttons),
       h("div", { class: "chips" }, ...legs.map((leg, i) => [chip(leg, i), " "]).flat()),
       r.waiting ? h("div", { class: "muted small" }, t("waiting: {why}", { why: r.waiting })) : "",
       r.error ? h("div", { class: "err small" }, r.error) : ""));
