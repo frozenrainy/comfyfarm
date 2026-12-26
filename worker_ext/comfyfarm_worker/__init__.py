@@ -19,7 +19,7 @@ from aiohttp import web
 from . import memory, watchdog
 from .allow import from_env, make_middleware
 
-EXT_VERSION = "0.12"
+EXT_VERSION = "0.13"
 
 NODE_CLASS_MAPPINGS = {}
 log = logging.getLogger("comfyfarm.worker")
@@ -27,6 +27,7 @@ log = logging.getLogger("comfyfarm.worker")
 # sha256 of inspect.getsource(original handler) for versions whose logic the copy below reproduces
 KNOWN_HANDLER_SOURCES = {
     "0.41.0": "a4a525bd8f70d971d3de7c06ebb97162dbe21d11d395ca680446a2c9f56a9660",
+    "0.50.0": "a4a525bd8f70d971d3de7c06ebb97162dbe21d11d395ca680446a2c9f56a9660",      # unchanged since 0.41.0
 }
 
 

@@ -291,7 +291,8 @@ def test_env_values_that_name_paths_are_refused(tmp_path):
     needed = {"HSA_OVERRIDE_GFX_VERSION": "12.0.1", "HSA_TOOLS_DISABLE_REGISTER": "1", "HIP_VISIBLE_DEVICES": "0",
               "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True,garbage_collection_threshold:0.6",
               "CUDA_VISIBLE_DEVICES": "0,1", "MIOPEN_FIND_MODE": "FAST", "TORCH_CUDA_ARCH_LIST": "8.6;12.0+PTX",
-              "COMFYFARM_ALLOW": "10.0.0.1,10.0.0.2,10.0.1.0/24", "TZ": "Asia/Seoul", "OMP_NUM_THREADS": "8"}
+              "COMFYFARM_ALLOW": "10.0.0.1,10.0.0.2,10.0.1.0/24", "TZ": "Asia/Seoul", "OMP_NUM_THREADS": "8",
+              "COMFYUI_ENABLE_MIOPEN": "1"}
     good = dict(profile, env=needed)
     validate(rd.build(good, inst), inst)                                     # positive control
     rd.check(good, inst)

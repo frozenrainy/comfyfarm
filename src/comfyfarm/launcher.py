@@ -76,7 +76,8 @@ ENV_PREFIXES = ("PYTORCH_", "TORCH_", "CUDA_", "HIP_", "HSA_", "ROCM_", "MIOPEN_
 ENV_FORMATS = {"COMFYFARM_ALLOW": "addrs", "TZ": "zone"}
 ENV_TOKEN = re.compile(r"[A-Za-z0-9._:,;=+ -]*")
 ENV_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?")
-ENV_KEYS = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "TOKENIZERS_PARALLELISM", "TZ"}
+ENV_KEYS = {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "TOKENIZERS_PARALLELISM", "TZ",
+            "COMFYUI_ENABLE_MIOPEN"}           # ComfyUI's own switch: MIOpen convolutions on AMD (off by default there)
 # Directories ComfyUI lets users write to (uploads, outputs, user files). They must not overlap <ART> or the parts of
 # <LOCAL> the launcher manages (core, nodes, frontend, run) in either direction: those hold what ComfyUI imports as code,
 # and an upload's subfolder can reach anything below the input directory. Elsewhere under <LOCAL> (a temp directory,

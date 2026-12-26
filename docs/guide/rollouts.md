@@ -40,11 +40,14 @@ while the store has no template, and after a recipe update. A template whose art
 and not offered. A recipe of your own: copy one in `recipes/` — the ComfyUI `ref` is a release
 tag, every node a full commit.
 
-**Another PyTorch for the same GPU**: `rocm10-gfx1201` builds the AMD half with ROCm 10.1 from AMD's own index
-(`torch 2.14.0+rocm10.1.0`) instead of PyTorch's ROCm 7.2 — a separate venv (`rocm101`) and template, so one worker
+**Another PyTorch for the same GPU**: `rocm10-gfx1201` builds the AMD half with ROCm 10.2 from AMD's own index
+(`torch 2.15.0+rocm10.2.0`) instead of PyTorch's ROCm 7.2 — a separate venv (`rocm102`) and template, so one worker
 can run it while the others keep `rocm-gfx1201`. Its `"torch"` lines pin the torch family, extras and all: AMD's index
 ships each GPU's kernels as an extra (`torch[device-gfx1201]`), and a torchvision left loose could come from PyPI built
 for CUDA. ROCm in a venv is the user-space half; the kernel driver (`amdgpu`) stays the host's.
+Its `--disable-dynamic-vram` is not optional on most hosts: ComfyUI turns DynamicVRAM on by itself from ROCm 7.14, and with
+Resizable BAR on, an `amdgpu` before Linux 7.3.8 can silently overwrite memory that is unmapped and mapped again at the
+same address ([ROCm/TheRock#8744](https://github.com/ROCm/TheRock/issues/8744)). Keep the flag when you copy the recipe.
 
 **Custom nodes in a recipe** — one entry per node pack in `nodes`:
 
